@@ -1,0 +1,526 @@
+{
+  "name": "agent",
+  "version": "0.2.5-proactive.1",
+  "apiVersion": 2,
+  "permissions": [
+    "net",
+    "kv",
+    "db",
+    "durable",
+    "proactive"
+  ],
+  "depends": {
+    "llm": "*",
+    "core.tools": "optional"
+  },
+  "conflicts": [],
+  "commands": [
+    {
+      "name": "ask",
+      "description": "问 Agent 一个问题",
+      "usage": "/ask <问题>"
+    },
+    {
+      "name": "reset",
+      "description": "清空当前会话的记忆",
+      "permission": "group_admin"
+    },
+    {
+      "name": "stop",
+      "aliases": [
+        "停",
+        "别说了"
+      ],
+      "description": "打断正在进行的回答（保留记忆）"
+    },
+    {
+      "name": "new",
+      "aliases": [
+        "新对话"
+      ],
+      "description": "开始新对话（清空本次记忆）",
+      "permission": "group_admin"
+    },
+    {
+      "name": "stats",
+      "aliases": [
+        "用量"
+      ],
+      "description": "查看本会话的记忆规模与今日用量"
+    },
+    {
+      "name": "help",
+      "aliases": [
+        "帮助",
+        "菜单"
+      ],
+      "description": "列出所有可用命令"
+    },
+    {
+      "name": "schedule",
+      "description": "查看本会话的定时任务",
+      "usage": "/schedule [cancel <id>]"
+    },
+    {
+      "name": "persona",
+      "permission": "group_admin",
+      "description": "查看或切换本会话的人格",
+      "usage": "/persona [名字]"
+    },
+    {
+      "name": "status",
+      "description": "查看 Agent 状态"
+    },
+    {
+      "name": "skill",
+      "description": "查看可用技能，或激活一个技能",
+      "usage": "/skill [<id> [任务]]"
+    }
+  ],
+  "regex": [],
+  "events": [
+    {
+      "event": [
+        "qq.group.msg_reject"
+      ]
+    },
+    {
+      "event": [
+        "qq.group.msg_receive"
+      ]
+    },
+    {
+      "event": [
+        "qq.group.at_message"
+      ]
+    },
+    {
+      "event": [
+        "qq.group.message"
+      ]
+    },
+    {
+      "event": [
+        "qq.c2c.message"
+      ]
+    }
+  ],
+  "buttons": [],
+  "cron": [
+    {
+      "name": "tick",
+      "cron": "* * * * *"
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/ui/*",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/overview",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/persona",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/test",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tools",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tools",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tools/config",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/skills",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/skills/:id",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/skills",
+      "auth": "admin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/skills/:id",
+      "auth": "admin"
+    }
+  ],
+  "hasMiddleware": false,
+  "services": [
+    "agent"
+  ],
+  "durableObjects": [
+    "Agent"
+  ],
+  "displayName": "Agent",
+  "description": "带工具调用的多轮对话：会话记忆、联网查资料、HTTP 请求、动态定时任务。需要配合「LLM 接口」插件使用。",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "proactive": {
+        "type": "object",
+        "title": "主动聊天（默认关闭，先设置群白名单）",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "groups": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "title": "允许的 group_openid"
+          },
+          "botUsers": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "title": "其他机器人的 member_openid（忽略）"
+          },
+          "probability": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.05,
+            "default": 0.05
+          },
+          "cooldownSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "default": 60
+          },
+          "contextLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "default": 30
+          },
+          "dailyLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 100
+          },
+          "dailyCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 200
+          },
+          "globalDailyCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 200
+          },
+          "timezone": {
+            "type": "string",
+            "default": "Asia/Shanghai"
+          }
+        }
+      },
+      "model": {
+        "type": "string",
+        "title": "模型别名",
+        "description": "plugin-llm 插件里配置的模型别名，默认 `chat`",
+        "default": "chat"
+      },
+      "system_prompt": {
+        "type": "string",
+        "format": "textarea",
+        "title": "系统提示词",
+        "description": "留空则用内置的默认人格",
+        "default": "你是一个运行在 QQ 上的助手。回答要简洁，能一句话说清就不要展开。\n你不确定的事情要直说，不要编造。\n你能调用工具时优先用工具拿事实，不要凭记忆猜。"
+      },
+      "max_model_steps": {
+        "type": "integer",
+        "title": "单次最多模型步数",
+        "description": "一步 = 一次模型调用。失控的循环会烧光时长与 token，建议 8–12",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 8
+      },
+      "max_tool_calls": {
+        "type": "integer",
+        "title": "单次最多工具调用",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 12
+      },
+      "history_limit": {
+        "type": "integer",
+        "title": "会话历史条数",
+        "description": "每次带多少条历史消息给模型。条数越多越贵",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 20
+      },
+      "request_timeout_ms": {
+        "type": "integer",
+        "title": "模型调用超时（毫秒）",
+        "minimum": 1000,
+        "maximum": 25000,
+        "default": 20000
+      },
+      "enable_tools": {
+        "type": "boolean",
+        "title": "启用工具调用",
+        "description": "关掉之后就是纯聊天，模型不会调用任何工具",
+        "default": true
+      },
+      "enable_vfs": {
+        "type": "boolean",
+        "title": "启用虚拟工作区",
+        "description": "模型可以读写工作区文件。默认开：不绑 R2 也能存 8KB 以内的文本；绑了 R2 才支持大文件",
+        "default": true
+      },
+      "enable_schedule": {
+        "type": "boolean",
+        "title": "启用动态定时任务",
+        "description": "模型可以自己创建提醒。需要机器人开启每分钟 cron",
+        "default": false
+      },
+      "enable_skills": {
+        "type": "boolean",
+        "title": "启用技能",
+        "description": "模型可以在对话里用 `/skill <id> <任务>` 激活技能。目录每轮只占几行，技能正文只在激活时载入",
+        "default": false
+      },
+      "enable_audit": {
+        "type": "boolean",
+        "title": "记录工具调用",
+        "description": "写进 D1，方便排障。会消耗 D1 写入额度",
+        "default": false
+      },
+      "show_typing": {
+        "type": "boolean",
+        "title": "回复前显示\"正在输入\"",
+        "description": "仅单聊有效",
+        "default": true
+      },
+      "isolate_sessions": {
+        "type": "boolean",
+        "title": "群聊按成员隔离会话",
+        "description": "打开后每个群成员拥有独立的历史，互相看不到对方聊的内容；适合客服、多租户。关闭时整个群共享一段历史（默认）。⚠️ 切换后已有记忆查不到，等于所有人重新开始",
+        "default": false
+      },
+      "expose_sender_id": {
+        "type": "boolean",
+        "title": "让模型知道说话人 ID",
+        "description": "提示词里带上说话人的 openid（不是 QQ 号，QQ 机器人接口拿不到真实 QQ 号）。同一用户在同一台机器人下稳定，换机器人就不同，不能跨机器人识别。开了模型才能区分群里不同的人、记住谁说过什么",
+        "default": false
+      },
+      "reply_mention": {
+        "type": "string",
+        "title": "回复时 @ 说话人",
+        "description": "关：不 @（默认，群里不吵）。仅群聊：群聊/频道里 @ 说话人，单聊不 @。总是：所有场景都 @。多人同时提问时 @ 一下，用户能一眼看出机器人在回谁",
+        "enum": [
+          "off",
+          "group",
+          "always"
+        ],
+        "enumNames": [
+          "关",
+          "仅群聊",
+          "总是"
+        ],
+        "default": "off"
+      },
+      "expose_datetime": {
+        "type": "boolean",
+        "title": "在提示词里带上当前时间",
+        "description": "关闭时模型需要自己调 time.now 取时间，省一点上下文。但模型经常忘记调、直接凭记忆编日期，需要精确日期的场景可以打开。注意这条不影响缓存——时间放在本轮用户消息里，不在系统提示词里",
+        "default": false
+      },
+      "personas": {
+        "type": "array",
+        "title": "人格",
+        "description": "每个会话绑一套。留空时用下面的「系统提示词」。会话里用 `/agent persona <名字>` 切换",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "title": "名字",
+              "description": "会话按它绑定，建议短且唯一（如 `cat`、`assistant`）"
+            },
+            "prompt": {
+              "type": "string",
+              "format": "textarea",
+              "title": "人格提示词",
+              "description": "这套人格的系统提示词"
+            },
+            "begin_dialogs": {
+              "type": "string",
+              "format": "textarea",
+              "title": "开场对话",
+              "description": "每轮插在历史最前面，用来锚定风格。每行一句，以 `user:` / `assistant:` 开头，例如：\nuser: 你好\nassistant: 你好呀～",
+              "default": ""
+            },
+            "tools": {
+              "type": "array",
+              "title": "可用工具",
+              "description": "留空 = 不限（用全局工具集）；填了就是白名单，只有这些工具能被这套人格使用。不能突破权限层",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "skills": {
+              "type": "array",
+              "title": "可见技能",
+              "description": "留空 = 不限（全部技能都可见）；填了就是白名单；空列表表示一个都看不到",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "custom_error_message": {
+              "type": "string",
+              "format": "textarea",
+              "title": "出错时的回复",
+              "description": "留空用通用错误文案。人格化回复能让出错时也不出戏",
+              "default": ""
+            }
+          }
+        },
+        "default": []
+      },
+      "default_persona": {
+        "type": "string",
+        "title": "默认人格",
+        "description": "会话没有显式绑人格时用哪一套；留空则用「系统提示词」",
+        "default": ""
+      },
+      "wake_prefix": {
+        "type": "string",
+        "title": "唤醒前缀",
+        "description": "「@ / 前缀 / 回复机器人」模式下，以此开头的消息也会触发。默认 `/`",
+        "default": "/"
+      },
+      "friend_needs_wake_prefix": {
+        "type": "boolean",
+        "title": "单聊需要前缀才触发",
+        "description": "关掉时私聊任何消息都会触发 Agent；打开后私聊也要带唤醒前缀",
+        "default": false
+      },
+      "timezone": {
+        "type": "string",
+        "title": "时区",
+        "default": "Asia/Shanghai"
+      },
+      "context_compression": {
+        "type": "string",
+        "enum": [
+          "off",
+          "truncate",
+          "summary"
+        ],
+        "title": "上下文压缩",
+        "description": "长会话怎么处理旧记录。`truncate` = 丢掉最老的整轮（零额外模型调用，推荐）；`summary` = 丢掉旧轮的同时让模型生成摘要，跨轮记忆更好，每次压缩会多一次模型调用；`off` = 只按历史条数截断",
+        "default": "truncate"
+      },
+      "max_context_tokens": {
+        "type": "integer",
+        "title": "压缩触发的 token 阈值",
+        "description": "估算值超过这个数就开始压缩。这是估算，真实用量由模型返回后覆盖。建议 8000–20000",
+        "minimum": 1000,
+        "maximum": 200000,
+        "default": 12000
+      },
+      "rate_limit_per_minute": {
+        "type": "integer",
+        "title": "每会话每分钟最多几次对话",
+        "description": "防止单人刷屏烧 token。0 = 不限制。被限时用户会收到一句提示",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 10
+      },
+      "content_filter_keywords": {
+        "type": "string",
+        "title": "内容安全关键词",
+        "description": "命中即拒绝、不发模型（逗号分隔）。留空 = 关闭。零外部依赖，只做纯文本匹配",
+        "default": ""
+      }
+    }
+  },
+  "defaultConfig": {
+    "proactive": {
+      "enabled": false,
+      "groups": [],
+      "botUsers": [],
+      "probability": 0.05,
+      "cooldownSeconds": 60,
+      "contextLimit": 30,
+      "dailyLimit": 100,
+      "dailyCalls": 200,
+      "globalDailyCalls": 200,
+      "timezone": "Asia/Shanghai"
+    },
+    "model": "chat",
+    "system_prompt": "你是一个运行在 QQ 上的助手。回答要简洁，能一句话说清就不要展开。\n你不确定的事情要直说，不要编造。\n你能调用工具时优先用工具拿事实，不要凭记忆猜。",
+    "personas": [],
+    "default_persona": "",
+    "wake_prefix": "/",
+    "friend_needs_wake_prefix": false,
+    "max_model_steps": 8,
+    "max_tool_calls": 12,
+    "history_limit": 20,
+    "request_timeout_ms": 20000,
+    "enable_tools": true,
+    "enable_vfs": true,
+    "enable_schedule": false,
+    "enable_skills": false,
+    "enable_audit": false,
+    "show_typing": true,
+    "isolate_sessions": false,
+    "expose_sender_id": false,
+    "reply_mention": "off",
+    "expose_datetime": false,
+    "timezone": "Asia/Shanghai",
+    "context_compression": "truncate",
+    "max_context_tokens": 12000,
+    "rate_limit_per_minute": 10,
+    "content_filter_keywords": ""
+  },
+  "ui": {
+    "path": "/ui/",
+    "title": "Agent"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "qflarebot-plugin-agent",
+  "version": "0.2.5-proactive.1",
+  "description": "QFlareBot 的 Agent 插件：带工具调用的多轮对话、会话记忆与可选的动态定时任务",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "qflarebot-plugin"
+  ],
+  "scripts": {
+    "build": "qqbot-plugin build",
+    "test": "vitest run --root ../.. plugins/agent",
+    "typecheck": "tsc --noEmit && tsc -p src/page/tsconfig.json --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@qqbot/plugin-cli": "workspace:*",
+    "@qqbot/sdk": "workspace:*",
+    "jsdom": "^30.1.3"
+  }
+}
