@@ -4,6 +4,7 @@ import { normalizePlugin } from '@qqbot/sdk'
 import plugin from '../index.js'
 import type { Agent } from '../do/agent-object.js'
 import { makeObject } from '../do/agent-test-object.js'
+import { proactiveDefaults } from '../proactive/config.js'
 import { defaultConfig } from '../config/index.js'
 import type { AgentConfig } from '../config/index.js'
 import type { InboundMessage } from '../types.js'
@@ -42,7 +43,8 @@ afterEach(() => {
 function setup(chat: LLMService['chat'] = async () => result(), config: Partial<AgentConfig> = {}) {
   const store = createTestDb()
   cleanup.push(() => store.close())
-  const { obj: agent } = makeObject()
+  const { obj: agent, storage } = makeObject()
+  Object.assign(storage, {getAlarm: async () => 1, setAlarm: async () => undefined})
   const llm: LLMService = {
     contractVersion: 1,
     chat: vi.fn(chat),
@@ -97,7 +99,7 @@ function setup(chat: LLMService['chat'] = async () => result(), config: Partial<
     args: text.split(' '),
     argText: text,
   })
-  return { store, agent, llm, ctx, send, reply, deps, tick, ask }
+  return { store, agent, storage, llm, ctx, send, reply, deps, tick, ask }
 }
 
 async function enqueue(agent: Agent, text: string) {
@@ -232,5 +234,47 @@ describe('执行流与 DO 队列的衔接', () => {
     await s.tick()
     expect(s.llm.chat).toHaveBeenCalledOnce()
     expect(await s.agent.stats()).toMatchObject({ locked: false, pending: 1 })
+  })
+})
+
+describe('normal Agent replies open the followup path', () => {
+  it('a normal completed reply lets the same human follow up without @ or a probability hit', async () => {
+    let count=0
+    const s=setup(async () => ++count === 1 ? result('你好，我是猫猫') : result('{"speak":true,"text":"好呀，接着聊。"}'), {
+      proactive:{...proactiveDefaults,enabled:true,groups:['g1'],followupEnabled:true},
+    })
+    await s.ask('你好')
+    const state=await s.storage.get<{window?:{userId:string;until:number}}>('proactive:group:g1')
+    expect(state?.window?.userId).toBe('new-user')
+    const later=Date.now()+11000
+    vi.spyOn(Date,'now').mockReturnValue(later);vi.spyOn(Math,'random').mockReturnValue(0.99)
+    const session=createMockSession({scene:'group',event:'qq.group.message',rawType:'GROUP_MESSAGE_CREATE',
+      targetId:'g1',userId:'new-user',messageId:'followup',atMe:false,content:'那我们接着聊吧',
+      raw:{timestamp:new Date(later).toISOString()},
+    })
+    await normalizePlugin(plugin).events.find(e=>e.event.includes('qq.group.message'))!.handler({ctx:s.ctx,session})
+    expect(s.llm.chat).toHaveBeenCalledTimes(2)
+    expect(session.replies).toEqual(['好呀，接着聊。'])
+    const history=await s.agent.history(30)
+    expect(history.some(h=>h.role==='user' && h.content==='那我们接着聊吧')).toBe(true)
+    expect(history.at(-1)?.content).toBe('好呀，接着聊。')
+  })
+  it('stop closes pending continuation and fences its result before delivery', async () => {
+    const s=setup(undefined,{proactive:{...proactiveDefaults,enabled:true,groups:['g1'],followupEnabled:true}})
+    const now=Date.now()
+    await s.agent.proactiveOpenWindow('g1',{userId:'new-user',messageId:'wake',at:now},s.ctx.config.proactive)
+    const future=now+10000;vi.spyOn(Date,'now').mockReturnValue(future)
+    const reservation=await s.agent.proactiveObserve({group:'g1',id:'follow',userId:'new-user',text:'继续',at:future,candidate:true,sampled:false},s.ctx.config.proactive)
+    const response=await normalizePlugin(plugin).commands.find(c=>c.name==='stop')!.handler({ctx:s.ctx,
+      session:createMockSession({scene:'group',targetId:'g1',userId:'new-user'}),command:'stop',args:[],argText:''})
+    expect(response).toContain('连续对话已结束')
+    expect(await s.agent.proactiveAuthorize('g1',reservation!.token,s.ctx.config.proactive,'late')).toBe(false)
+  })
+  it('a failed normal run never opens a followup window', async () => {
+    const s=setup(async () => {throw new Error('bad credentials')}, {
+      proactive:{...proactiveDefaults,enabled:true,groups:['g1'],followupEnabled:true},
+    })
+    await s.ask('你好')
+    expect((await s.storage.get<{window?:unknown}>('proactive:group:g1'))?.window).toBeUndefined()
   })
 })

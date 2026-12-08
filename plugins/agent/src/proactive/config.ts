@@ -1,4 +1,8 @@
 export interface ProactiveConfig {
+  followupEnabled: boolean
+  followupSeconds: number
+  followupLimit: number
+  followupIntervalSeconds: number
   enabled: boolean
   groups: string[]
   botUsers: string[]
@@ -11,6 +15,7 @@ export interface ProactiveConfig {
   timezone: string
 }
 export const proactiveDefaults: ProactiveConfig = {
+  followupEnabled: false, followupSeconds: 60, followupLimit: 3, followupIntervalSeconds: 10,
   enabled: false, groups: [], botUsers: [], probability: 0.05,
   cooldownSeconds: 60, contextLimit: 30, dailyLimit: 100,
   dailyCalls: 200, globalDailyCalls: 200, timezone: 'Asia/Shanghai',
@@ -22,9 +27,11 @@ export function proactiveConfig(value: unknown): ProactiveConfig | null {
   for (const k of ['groups', 'botUsers'] as const) {
     if (!Array.isArray(c[k]) || c[k].some(x => typeof x !== 'string' || !x.trim() || x.length > 128)) return null
   }
+  if (typeof c.followupEnabled !== 'boolean') return null
   if (!c.groups.length || c.groups.length > 20 || c.botUsers.length > 100) return null
   if (!Number.isFinite(c.probability) || c.probability < 0 || c.probability > 0.05) return null
   for (const [k, min, max] of [
+    ['followupSeconds', 10, 120], ['followupLimit', 1, 5], ['followupIntervalSeconds', 10, 60],
     ['cooldownSeconds', 60, 3600], ['contextLimit', 1, 30], ['dailyLimit', 1, 100],
     ['dailyCalls', 1, 1000], ['globalDailyCalls', 1, 2000],
   ] as const) if (!Number.isInteger(c[k]) || c[k] < min || c[k] > max) return null
@@ -37,6 +44,10 @@ export function localDay(now: number, timezone: string): string {
 export const proactiveSchema = {
   type: 'object', title: '主动聊天（默认关闭，先设置群白名单）', additionalProperties: false,
   properties: {
+    followupEnabled: { type: 'boolean', title: '启用连续对话（同一群友）', default: false },
+    followupSeconds: { type: 'integer', title: '连续对话窗口（秒，每次成功回复后续期）', minimum: 10, maximum: 120, default: 60 },
+    followupLimit: { type: 'integer', title: '每个窗口最多自动跟进轮数（沉默也计一轮）', minimum: 1, maximum: 5, default: 3 },
+    followupIntervalSeconds: { type: 'integer', title: '连续对话最短判断间隔（秒）', minimum: 10, maximum: 60, default: 10 },
     enabled: { type: 'boolean', default: false },
     groups: { type: 'array', maxItems: 20, items: { type: 'string' }, default: [], title: '允许的 group_openid' },
     botUsers: { type: 'array', maxItems: 100, items: { type: 'string' }, default: [], title: '其他机器人的 member_openid（忽略）' },

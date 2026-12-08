@@ -1,4 +1,4 @@
-import { proactiveChat } from './proactive/chat.js'
+import { proactiveChat, recordDirectReply, isHuman, interruptFollowup } from './proactive/chat.js'
 /**
  * 插件入口。
  *
@@ -202,6 +202,7 @@ export default definePlugin<AgentConfig>({
       permission: 'group_admin',
       async handler({ session, ctx }) {
         const cfg = await resolveConfig(ctx)
+        await interruptFollowup(session, ctx, cfg, true)
         const stub = agentStub(ctx, conversationKey(session, cfg.isolate_sessions))
         await stub.reset()
         return '这个会话的记忆已经清空了。'
@@ -223,11 +224,12 @@ export default definePlugin<AgentConfig>({
       description: '打断正在进行的回答（保留记忆）',
       async handler({ session, ctx }) {
         const cfg = await resolveConfig(ctx)
+        const interrupted = await interruptFollowup(session, ctx, cfg)
         const stub = agentStub(ctx, conversationKey(session, cfg.isolate_sessions))
         const result = await stub.stop()
         return result.stopped
           ? '好，这次回答停下了。之前的对话记忆还在。'
-          : '现在没有正在进行的回答。'
+          : interrupted ? '好，连续对话已结束。之前的对话记忆还在。' : '现在没有正在进行的回答。'
       },
     },
 
@@ -249,6 +251,7 @@ export default definePlugin<AgentConfig>({
       permission: 'group_admin',
       async handler({ session, ctx }) {
         const cfg = await resolveConfig(ctx)
+        await interruptFollowup(session, ctx, cfg, true)
         const stub = agentStub(ctx, conversationKey(session, cfg.isolate_sessions))
         await stub.reset()
         return '好，重新开始。之前的对话我已经不记得了。'
@@ -687,6 +690,7 @@ async function prepareInbound(
   llm: LLMService,
 ): Promise<InboundMessage> {
   const message = toInboundMessage(session, config.isolate_sessions)
+  message.followupEligible = isHuman(session, Array.isArray(config.proactive?.botUsers) ? config.proactive.botUsers : [])
 
   // 事件里拿到的正文可能带 /agent 前缀，剥掉
   const cleaned = text.replace(/^\/agent\s*/i, '').trim()
@@ -724,6 +728,7 @@ async function handleMessage(
   const logger = ctx.logger
   const config = resolvedConfig ?? (await resolveConfig(ctx))
 
+  await interruptFollowup(session, ctx, config)
   if (!(await admitInbound(session, ctx, config, text))) return
 
   const llm = await resolveLlmOrExplain(session, ctx)
@@ -820,6 +825,7 @@ async function runUntilQueueEmpty(
       deadline,
       shouldClaimNext: () => i < 4 && Date.now() < deadline,
     }, runId, message)
+    if (next.ok && next.replied) await recordDirectReply(deps.ctx, deps.config, message)
     if (next.suspended) return true
     if (!next.next?.acquired || !next.next.runId || !next.next.message) return false
     runId = next.next.runId

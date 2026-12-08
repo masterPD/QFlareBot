@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMockContext, createMockSession } from '@qqbot/sdk/testing'
 import { defaultConfig } from '../config/index.js'
 import { proactiveDefaults } from './config.js'
-import { combinedContext, isHuman, parseDecision, proactiveChat } from './chat.js'
+import { combinedContext, isHuman, parseDecision, proactiveChat, recordDirectReply } from './chat.js'
 import { makeObject } from '../do/agent-test-object.js'
 vi.mock('../persona.js', async importOriginal => ({ ...await importOriginal<object>(), getPersonaBinding: vi.fn(async () => undefined) }))
 vi.mock('../prompt-fragments.js', async importOriginal => ({ ...await importOriginal<object>(), listActiveFragments: vi.fn(async () => []) }))
@@ -22,7 +22,7 @@ function setup() {
   const session = createMockSession({scene:'group',event:'qq.group.message',rawType:'GROUP_MESSAGE_CREATE',
     raw:{timestamp:new Date().toISOString()},targetId:'g',userId:'human',botId:'bot',atMe:false,messageId:'m',content:'今天天气不错'})
   const ctx = createMockContext({name:'agent',defaultConfig:c})
-  Object.assign(ctx, { durable:{ get:()=>obj }, service:()=>({chat}) })
+  Object.assign(ctx, { botId:'bot', durable:{ get:()=>obj }, service:()=>({chat}) })
   Object.assign(session,{reply,canReply:true})
   const log = vi.spyOn(ctx.logger, 'info')
   vi.spyOn(Math,'random').mockReturnValue(0)
@@ -42,6 +42,61 @@ describe('proactive worker and DO integration', () => {
     const x=setup()
     await Promise.all(Array.from({length:20},(_,i)=>proactiveChat({...x.session,messageId:String(i)},x.ctx,x.c,false)))
     expect(x.chat).toHaveBeenCalledTimes(1); expect(x.reply).toHaveBeenCalledTimes(1)
+  })
+  it('recordDirectReply fails closed for old queued records, bots, disabled features and stale replies', async () => {
+    const x=setup();x.c.proactive.followupEnabled=true
+    const message={conversation:'group:g',scene:'group' as const,targetId:'g',userId:'human',userName:'',
+      text:'hello',displayText:'hello',attachments:[],receivedAt:Date.now(),passiveMessageId:'wake',followupEligible:true}
+    for(const patch of [{followupEligible:undefined},{followupEligible:false},{userId:'bot'}, {receivedAt:Date.now()-121000}]) {
+      await recordDirectReply(x.ctx,x.c,{...message,...patch})
+      expect((await x.storage.get<{window?:unknown}>('proactive:group:g'))?.window).toBeUndefined()
+    }
+    await recordDirectReply(x.ctx,x.c,message)
+    expect((await x.storage.get<{window?:{userId:string}}>('proactive:group:g'))?.window?.userId).toBe('human')
+  })
+  it('model silence ends followup, logs a decision without content, and does not send', async () => {
+    const x=setup();x.c.proactive.followupEnabled=true
+    const earlier=Date.now()-11000
+    await x.obj.proactiveOpenWindow('g',{userId:'human',messageId:'wake',at:earlier},x.c.proactive)
+    const state=await x.storage.get<{window:{nextAt:number}}>('proactive:group:g');state!.window.nextAt=earlier
+    await x.storage.put('proactive:group:g',state)
+    x.chat.mockResolvedValue({text:'{"speak":false}',finish_reason:'stop'})
+    vi.spyOn(Math,'random').mockReturnValue(0.99)
+    await proactiveChat(x.session,x.ctx,x.c,false)
+    expect(x.chat).toHaveBeenCalledTimes(1);expect(x.reply).not.toHaveBeenCalled()
+    expect((await x.storage.get<{window?:unknown}>('proactive:group:g'))?.window).toBeUndefined()
+    expect(JSON.stringify(x.log.mock.calls)).toContain('followup')
+    expect(JSON.stringify(x.log.mock.calls)).not.toContain(x.session.content)
+  })
+  it('model context attributes speakers without leaking user identifiers', () => {
+    const data=combinedContext([], [{id:'1',text:'hi',at:1,userId:'private-alice'},{id:'2',text:'yo',at:2,userId:'private-bob'}],30,'private-alice')
+    expect(data.map(x=>x.speaker)).toEqual(['current_user','other_user'])
+    expect(JSON.stringify(data)).not.toContain('private-')
+  })
+  it('failed history persistence after delivery does not cause a permission backoff or repeat send', async () => {
+    const x=setup();vi.spyOn(x.obj,'proactiveRemember').mockRejectedValue(new Error('db unavailable'))
+    await proactiveChat(x.session,x.ctx,x.c,false)
+    expect(x.reply).toHaveBeenCalledOnce()
+    expect((await x.storage.get<{blockedUntil:number}>('proactive:group:g'))?.blockedUntil).toBe(0)
+  })
+  it('quoted replies on an at-message event can follow an open window but never start random chatter', async () => {
+    const x=setup();x.c.proactive.followupEnabled=true
+    const earlier=Date.now()-11000
+    await x.obj.proactiveOpenWindow('g',{userId:'human',messageId:'wake',at:earlier},x.c.proactive)
+    const state=await x.storage.get<{window:{nextAt:number}}>('proactive:group:g');state!.window.nextAt=earlier
+    await x.storage.put('proactive:group:g',state)
+    Object.assign(x.session,{event:'qq.group.at_message'})
+    vi.spyOn(Math,'random').mockReturnValue(0.99)
+    await proactiveChat(x.session,x.ctx,x.c,false)
+    expect(x.reply).toHaveBeenCalledOnce()
+    const y=setup();Object.assign(y.session,{event:'qq.group.at_message'})
+    await proactiveChat(y.session,y.ctx,y.c,false)
+    expect(y.chat).not.toHaveBeenCalled()
+  })
+  it('a permission rejection before the first message blocks opening a window', async () => {
+    const x=setup();x.c.proactive.followupEnabled=true
+    await x.obj.proactivePermission('g',false)
+    expect(await x.obj.proactiveOpenWindow('g',{userId:'human',messageId:'wake',at:Date.now()},x.c.proactive)).toBe(false)
   })
   it('explicit wake observes but never calls a model on the proactive path', async () => {
     const x=setup(); await proactiveChat(x.session,x.ctx,x.c,true)

@@ -13,6 +13,9 @@ export type ConversationKey = string
 
 /** 归一化后的入站消息：平台差异在入站适配里消化掉，loop 只看这个 */
 export interface InboundMessage {
+  /** Host-verified human sender; old queued messages cannot open a followup window. */
+  followupEligible?: boolean
+
   /** 框架签发，随任务持久化。禁止放进模型提示词或日志。 */
   toolInvocation?: import('@qqbot/sdk').ToolInvocation
   /** 会话键，同一个会话的 run 串行处理 */

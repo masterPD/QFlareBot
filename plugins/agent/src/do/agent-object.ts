@@ -1,5 +1,5 @@
 import { proactiveConfig, localDay } from '../proactive/config.js'
-import { observe, authorize, emptyGroup, type GroupState, type GlobalState, type Observe } from '../proactive/state.js'
+import { observe, authorize, emptyGroup, openWindow, finish, type ReplyAnchor, type GroupState, type GlobalState, type Observe } from '../proactive/state.js'
 /**
  * 每个会话一个 Durable Object：**只做会话串行化、run 队列与会话历史**。
  *
@@ -178,9 +178,9 @@ export class Agent extends PluginDurableObject {
   async proactivePermission(group: string, allowed: boolean) {
     return this.ctx.storage.transaction(async storage => {
       const key = `proactive:group:${group}`
-      const state = await readValue<GroupState>(storage, key)
-      if (!state) return
+      const state = await readValue<GroupState>(storage, key) ?? emptyGroup(localDay(Date.now(), 'Asia/Shanghai'))
       state.blockedUntil = allowed ? 0 : Number.MAX_SAFE_INTEGER
+      delete state.window
       delete state.lease
       await writeValue(storage, key, state)
     })
@@ -195,6 +195,7 @@ export class Agent extends PluginDurableObject {
         const state = await readValue<GroupState>(storage, key)
         if (!state || !Array.isArray(state.lines)) return
         const now = Date.now()
+        if (state.window && state.window.until <= now) delete state.window
         state.lines = state.lines.filter(x => now - x.at < 3600_000)
         state.seen = state.seen.filter(x => now - x.at < 300_000)
         state.outgoing = (state.outgoing ?? []).filter(x => now - x.at < 300_000)
@@ -204,21 +205,49 @@ export class Agent extends PluginDurableObject {
     }
     if (needsCleanup) await this.ctx.storage.setAlarm(Date.now() + 3600_000)
   }
-  async proactiveFinish(group: string, token: string, denied = false) {
+  async proactiveInterrupt(group: string, clearContext = false): Promise<boolean> {
     return this.ctx.storage.transaction(async storage => {
       const key = `proactive:group:${group}`
       const state = await readValue<GroupState>(storage, key)
-      if (state?.lease?.token !== token) return
-      if (state.lease.sending) state.nextSend = Date.now() + (state.lease.cooldownMs ?? 60_000)
+      if (!state) return false
+      const interrupted = !!state.window || !!state.lease
+      delete state.window
       delete state.lease
-      if (denied) state.blockedUntil = Date.now() + 3600_000
+      if (clearContext) state.lines = []
+      await writeValue(storage, key, state)
+      return interrupted
+    })
+  }
+  async proactiveOpenWindow(group: string, anchor: ReplyAnchor, rawConfig: unknown) {
+    const c = proactiveConfig(rawConfig)
+    if (!c || !c.groups.includes(group)) return false
+    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 3600_000)
+    return this.ctx.storage.transaction(async storage => {
+      const now = Date.now(), key = `proactive:group:${group}`
+      const state = await readValue<GroupState>(storage, key) ?? emptyGroup(localDay(now, c.timezone))
+      const day = localDay(now, c.timezone)
+      if (state.day !== day) { state.day = day; state.calls = 0; state.sends = 0; delete state.window }
+      if (!openWindow(state, anchor, c, now)) return false
+      await writeValue(storage, key, state)
+      return true
+    })
+  }
+  async proactiveFinish(group: string, token: string, denied = false, rawConfig?: unknown, delivered?: ReplyAnchor) {
+    return this.ctx.storage.transaction(async storage => {
+      const key = `proactive:group:${group}`
+      const state = await readValue<GroupState>(storage, key)
+      if (!state) return
+      finish(state, token, Date.now(), denied, proactiveConfig(rawConfig) ?? undefined, delivered)
       await writeValue(storage, key, state)
     })
   }
-  async proactiveRemember(id: string, text: string) {
+  async proactiveRemember(id: string, text: string, input?: {text: string; userId: string; at: number}) {
     await this.ctx.storage.transaction(async storage => {
       if (await storage.get(`proactive-sent:${id}`)) return
-      await this.appendHistory([{ role: 'assistant', content: text, toolCallsJson: null, createdAt: Date.now() }], storage)
+      await this.appendHistory([
+        ...(input ? [{ role: 'user' as const, content: input.text.slice(0, 500), userId: input.userId, messageId: id, toolCallsJson: null, createdAt: input.at }] : []),
+        { role: 'assistant', content: text, toolCallsJson: null, createdAt: Date.now() },
+      ], storage)
       // Only last accepted message ID is needed: caller never retries deliveries.
       const previous = await storage.get<string>('proactive:lastSent')
       if (previous) await storage.delete(`proactive-sent:${previous}`)
