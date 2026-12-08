@@ -1,0 +1,29 @@
+{
+  "name": "qflarebot-plugin-llm",
+  "version": "0.2.4-google.3",
+  "description": "QFlareBot \u7684\u5927\u6a21\u578b\u63a5\u53e3\u63d2\u4ef6\uff1a\u7edf\u4e00\u7ba1\u7406\u4f9b\u5e94\u5546\u4e0e\u6a21\u578b\u522b\u540d\uff0c\u5411\u5176\u4ed6\u63d2\u4ef6\u5bfc\u51fa llm \u670d\u52a1\uff08\u542b\u5de5\u5177\u8c03\u7528\u4e0e\u591a\u6a21\u6001\u900f\u4f20\uff09",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "qflarebot-plugin"
+  ],
+  "exports": "./src/index.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/clown145/qflarebot-plugin-llm.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build-page.mjs && qqbot-plugin build",
+    "typecheck": "tsc --noEmit && tsc -p web/tsconfig.json --noEmit",
+    "test": "vitest run --root ../.. plugins/llm"
+  },
+  "devDependencies": {
+    "@qqbot/sdk": "workspace:*",
+    "@qqbot/plugin-cli": "workspace:*",
+    "esbuild": "^0.28.0",
+    "jsdom": "^30.1.3"
+  }
+}

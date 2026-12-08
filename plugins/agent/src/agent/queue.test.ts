@@ -262,9 +262,11 @@ describe('normal Agent replies open the followup path', () => {
   it('stop closes pending continuation and fences its result before delivery', async () => {
     const s=setup(undefined,{proactive:{...proactiveDefaults,enabled:true,groups:['g1'],followupEnabled:true}})
     const now=Date.now()
+    const time=vi.spyOn(Date,'now').mockReturnValue(now)
     await s.agent.proactiveOpenWindow('g1',{userId:'new-user',messageId:'wake',at:now},s.ctx.config.proactive)
-    const future=now+10000;vi.spyOn(Date,'now').mockReturnValue(future)
+    const future=now+10000;time.mockReturnValue(future)
     const reservation=await s.agent.proactiveObserve({group:'g1',id:'follow',userId:'new-user',text:'继续',at:future,candidate:true,sampled:false},s.ctx.config.proactive)
+    expect(reservation).not.toBeNull()
     const response=await normalizePlugin(plugin).commands.find(c=>c.name==='stop')!.handler({ctx:s.ctx,
       session:createMockSession({scene:'group',targetId:'g1',userId:'new-user'}),command:'stop',args:[],argText:''})
     expect(response).toContain('连续对话已结束')
