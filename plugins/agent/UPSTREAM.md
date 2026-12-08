@@ -5,3 +5,5 @@ License: MIT, retained in LICENSE.
 Local changes: src/proactive/*, src/config/index.ts, src/index.ts, src/do/agent-object.ts, src/types.ts, src/agent/queue.test.ts and workspace manifest test paths.
 Local version proactive.2 adds opt-in bounded same-sender followup windows and safe decision logs.
 Package paths adjusted for workspace. No LLM code or credentials vendored.
+
+Local version proactive.3 adds a bounded ingress snapshot of same-whitelisted-group chatter to normal wake/ask context, retaining bot filters, session isolation, persona, history and tool actor permissions.

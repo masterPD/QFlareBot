@@ -1,6 +1,6 @@
 {
   "name": "agent",
-  "version": "0.2.5-proactive.2",
+  "version": "0.2.5-proactive.3",
   "apiVersion": 2,
   "permissions": [
     "net",
@@ -191,6 +191,11 @@
         "title": "主动聊天（默认关闭，先设置群白名单）",
         "additionalProperties": false,
         "properties": {
+          "wakeContextEnabled": {
+            "type": "boolean",
+            "title": "普通 @/前缀唤醒参考最近群聊（同一白名单群）",
+            "default": true
+          },
           "followupEnabled": {
             "type": "boolean",
             "title": "启用连续对话（同一群友）",
@@ -508,6 +513,7 @@
   },
   "defaultConfig": {
     "proactive": {
+      "wakeContextEnabled": true,
       "followupEnabled": false,
       "followupSeconds": 60,
       "followupLimit": 3,

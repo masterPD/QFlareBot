@@ -280,3 +280,16 @@ describe('normal Agent replies open the followup path', () => {
     expect((await s.storage.get<{window?:unknown}>('proactive:group:g1'))?.window).toBeUndefined()
   })
 })
+
+describe('ordinary replies can use surrounding group chatter',()=>{
+  it('a normal ask sees surrounding chatter without rewriting long-term user history',async()=>{
+    const s=setup(async()=>result('你们刚才在聊周末去海边'),{proactive:{...proactiveDefaults,enabled:true,groups:['g1']}})
+    const now=Date.now()
+    await s.agent.proactiveObserve({group:'g1',id:'ambient',text:'群友说周末去海边',at:now,userId:'friend',candidate:false,sampled:false},s.ctx.config.proactive)
+    await s.ask('你怎么看？')
+    expect(JSON.stringify(vi.mocked(s.llm.chat).mock.calls)).toContain('群友说周末去海边')
+    const history=await s.agent.history(30)
+    expect(history.filter(h=>h.role==='user').map(h=>h.content)).toEqual(['你怎么看？'])
+    expect(JSON.stringify(history)).not.toContain('[最近群聊背景')
+  })
+})

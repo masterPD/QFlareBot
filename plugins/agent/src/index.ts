@@ -1,4 +1,4 @@
-import { proactiveChat, recordDirectReply, isHuman, interruptFollowup } from './proactive/chat.js'
+import { proactiveChat, recordDirectReply, isHuman, interruptFollowup, wakeGroupContext } from './proactive/chat.js'
 /**
  * 插件入口。
  *
@@ -734,7 +734,9 @@ async function handleMessage(
   const llm = await resolveLlmOrExplain(session, ctx)
   if (!llm) return
 
+  const groupContext = await wakeGroupContext(session,ctx,config)
   const message = await prepareInbound(session, text, config, llm)
+  if (groupContext.length) message.groupContext = groupContext
   const tools = config.enable_tools ? coreTools(ctx) : null
   if (tools) {
     try { message.toolInvocation = await tools.capture() }

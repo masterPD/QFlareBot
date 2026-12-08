@@ -38,6 +38,24 @@ export function combinedContext(history: HistoryRow[], lines: Line[], limit: num
   }))
 }
 
+/** Capture once at ingress: queued/resumed work keeps the same background, never newer chatter. */
+export async function wakeGroupContext(session: Session, ctx: PluginContext<AgentConfig>, config: AgentConfig): Promise<Line[]> {
+  const c = proactiveConfig(config.proactive)
+  if (!c?.wakeContextEnabled || config.isolate_sessions || session.scene !== 'group' ||
+    !c.groups.includes(session.targetId) || !session.messageId || !isHuman(session,c.botUsers)) return []
+  let timer:ReturnType<typeof setTimeout>|undefined
+  try {
+    return await Promise.race([
+      ctx.durable.get<Agent>('Agent','proactive:coordinator:v1')
+        .proactiveContext(session.targetId,c,session.timestamp,session.messageId),
+      new Promise<Line[]>((_,reject)=>{timer=setTimeout(()=>reject(new Error('context read timeout')),1000)}),
+    ])
+  } catch {
+    ctx.logger.info('最近群聊背景读取失败，本轮沿用原有会话历史')
+    return []
+  } finally {if(timer!==undefined)clearTimeout(timer)}
+}
+
 /** A new explicit request supersedes pending implicit continuation immediately. */
 export async function interruptFollowup(session: Session, ctx: PluginContext<AgentConfig>, config: AgentConfig, clearContext = false): Promise<boolean> {
   const c = proactiveConfig(config.proactive)
