@@ -58,8 +58,17 @@ export async function readJson(request: Request, maxBytes = 256 * 1024): Promise
  * 超限时不再吞掉整个最后的 chunk——字节级截断：错误消息按上限截掉比整段丢失更诚实，
  * JSON 解析失败的报错也更接近真实原因（超限 vs 上游真的发了坏 JSON）。
  * 上游错误页/坏流由此被挡在内存之外。
+ * strict 模式不截断：超限即取消并抛 ResponseTooLarge；恰好达到上限仍检查流是否结束。
  */
-export async function readTextLimited(response: Response, maxBytes: number): Promise<string> {
+export class ResponseTooLarge extends Error {
+  constructor() { super('上游响应超过大小上限'); this.name = 'ResponseTooLarge' }
+}
+
+export async function readTextLimited(response: Response, maxBytes: number, strict = false): Promise<string> {
+  if (strict && Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    throw new ResponseTooLarge()
+  }
   if (!response.body) return ''
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
@@ -76,6 +85,10 @@ export async function readTextLimited(response: Response, maxBytes: number): Pro
       }
       const room = maxBytes - bytes
       if (value.byteLength > room) {
+        if (strict) {
+          await reader.cancel().catch(() => {})
+          throw new ResponseTooLarge()
+        }
         out += decoder.decode(value.slice(0, room), { stream: true })
         bytes = maxBytes
         over = true
@@ -84,7 +97,7 @@ export async function readTextLimited(response: Response, maxBytes: number): Pro
       }
       bytes += value.byteLength
       out += decoder.decode(value, { stream: true })
-      if (bytes === maxBytes) {
+      if (bytes === maxBytes && !strict) {
         await reader.cancel().catch(() => {})
         break
       }
@@ -100,8 +113,8 @@ export async function readTextLimited(response: Response, maxBytes: number): Pro
   }
 }
 
-export async function readJsonLimited(response: Response, maxBytes: number): Promise<unknown> {
-  const text = await readTextLimited(response, maxBytes)
+export async function readJsonLimited(response: Response, maxBytes: number, strict = false): Promise<unknown> {
+  const text = await readTextLimited(response, maxBytes, strict)
   try {
     return JSON.parse(text)
   } catch {

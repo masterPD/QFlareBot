@@ -1,6 +1,6 @@
 import type { Logger } from '@qqbot/sdk'
 import { LLMError, errorMessage } from './errors.js'
-import { createAbortHandle, readJsonLimited, sleep, type AbortHandle } from './http.js'
+import { createAbortHandle, readJsonLimited, ResponseTooLarge, sleep, type AbortHandle } from './http.js'
 import { LIMITS } from './config/types.js'
 import type { BuiltRequest } from './protocols/types.js'
 import { fetchError, retryDelay, shouldRetryStatus, upstreamError, type UpstreamContext } from './upstream.js'
@@ -15,6 +15,8 @@ export interface TransportOptions {
   timeoutMs: number
   maxRetries: number
   signal?: AbortSignal
+  /** Internal bounded opt-in for image responses; chat retains its existing limit. */
+  responseMaxBytes?: number
 }
 
 /** 退避等待时用来判断「这次失败算超时还是调用方取消」的来源 */
@@ -76,7 +78,9 @@ export async function fetchJson(built: BuiltRequest, options: TransportOptions):
         throw error
       }
       try {
-        return await readJsonLimited(response, MAX_RESPONSE_BYTES)
+        const maxBytes=Number.isInteger(options.responseMaxBytes)
+          ? Math.max(1,Math.min(options.responseMaxBytes!,6*1024*1024)) : MAX_RESPONSE_BYTES
+        return await readJsonLimited(response, maxBytes, options.responseMaxBytes !== undefined)
       } catch (err) {
         if (handle.timedOut() || handle.parentAborted()) {
           throw fetchError(err, options.context, handle.timedOut(), handle.parentAborted())
@@ -85,6 +89,7 @@ export async function fetchJson(built: BuiltRequest, options: TransportOptions):
           provider: options.context.provider,
           alias: options.context.alias,
           cause: err,
+          ...(options.responseMaxBytes !== undefined ? {detail:err instanceof ResponseTooLarge ? 'response_limit' : 'response_invalid'} : {}),
         })
       }
     } catch (err) {

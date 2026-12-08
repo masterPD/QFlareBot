@@ -1,6 +1,8 @@
 import {describe,it,expect,vi} from 'vitest'
 import {googleNative,googleBody,parseGoogleSearch,parseGoogleImage} from './google-native.js'
 import {LLM} from './service.js'
+import {readJsonLimited,ResponseTooLarge} from './http.js'
+import {GOOGLE_IMAGE_MAX_BYTES,GOOGLE_IMAGE_RESPONSE_BYTES} from './google-native.js'
 import {fixedStore} from './store.js'
 import {createDefaultConfig} from './config/defaults.js'
 const logger={debug:vi.fn(),info:vi.fn(),warn:vi.fn(),error:vi.fn()}
@@ -59,7 +61,7 @@ describe('Google official native capabilities',()=>{
   const fetch=vi.fn()
   await expect(googleNative('search',target,{prompt:''},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000},timeoutMs:18000,maxRetries:0})).rejects.toThrow('搜索词')
   expect(fetch).not.toHaveBeenCalled()
-  expect(()=>parseGoogleImage({steps:[{type:'model_output',content:[{type:'image',mime_type:'image/png',data:'A'.repeat(1600004)}]}]})).toThrow('大小')
+  expect(()=>parseGoogleImage({steps:[{type:'model_output',content:[{type:'image',mime_type:'image/png',data:'A'.repeat(4*Math.ceil(GOOGLE_IMAGE_MAX_BYTES/3)+4)}]}]})).toThrow('大小')
  })
  it('requests compact JPEG and accepts a JPEG signature',async()=>{
   const jpeg={status:'completed',steps:[{type:'model_output',content:[{type:'image',mime_type:'image/jpeg',data:btoa('\xff\xd8\xff'+'x'.repeat(69))}]}]}
@@ -72,7 +74,7 @@ describe('Google official native capabilities',()=>{
   const cases=[
    [[], 'image_missing'],
    [[...image.steps[0]!.content,...image.steps[0]!.content], 'image_multiple'],
-   [[{type:'image',mime_type:'image/png',data:'A'.repeat(1600004)}], 'image_too_large'],
+   [[{type:'image',mime_type:'image/png',data:'A'.repeat(4*Math.ceil(GOOGLE_IMAGE_MAX_BYTES/3)+4)}], 'image_too_large'],
    [[{type:'image',mime_type:'image/svg+xml',data:'AAAA'}], 'image_mime'],
    [[{type:'image',mime_type:'image/png',data:'%%%='}], 'image_encoding'],
    [[{type:'image',mime_type:'image/png',data:btoa('not an image')}], 'image_signature'],
@@ -85,8 +87,36 @@ describe('Google official native capabilities',()=>{
  })
  it('reports an unreadable or truncated image response without leaking its contents',async()=>{
   const fetch=vi.fn().mockResolvedValue(new Response('{"secret":"'+key))
-  await expect(googleNative('image',target,{prompt:'cat'},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000,apiKey:key},timeoutMs:18000,maxRetries:0})).rejects.toMatchObject({code:'bad_response',detail:'image_response_unreadable'})
+  await expect(googleNative('image',target,{prompt:'cat'},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000,apiKey:key},timeoutMs:18000,maxRetries:0})).rejects.toMatchObject({code:'bad_response',detail:'image_response_invalid'})
   expect(fetch).toHaveBeenCalledOnce()
+ })
+ it('accepts image JSON over the chat limit without changing search limits or decoding the whole image',async()=>{
+  const data=btoa('\xff\xd8\xff')+'A'.repeat(3*1024*1024)
+  const json=JSON.stringify({status:'completed',steps:[{type:'model_output',content:[{type:'image',mime_type:'image/jpeg',data}]}]})
+  const fetch=vi.fn().mockImplementation(async()=>new Response(json))
+  const opts={fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000},timeoutMs:18000,maxRetries:0}
+  const result=await googleNative('image',target,{prompt:'cat'},opts)
+  expect('byteSize' in result && result.byteSize).toBe(data.length*3/4)
+  await expect(googleNative('search',target,{prompt:'weather'},opts)).rejects.toMatchObject({code:'bad_response'})
+  expect(fetch).toHaveBeenCalledTimes(2)
+ })
+ it('distinguishes oversized image transport responses without retries and cancels excess data',async()=>{
+  const cancel=vi.fn()
+  const stream=new ReadableStream({start(c){c.enqueue(new Uint8Array(GOOGLE_IMAGE_RESPONSE_BYTES+1))},cancel})
+  const fetch=vi.fn().mockResolvedValue(new Response(stream))
+  await expect(googleNative('image',target,{prompt:'cat'},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000},timeoutMs:18000,maxRetries:2})).rejects.toMatchObject({code:'bad_response',detail:'image_response_too_large'})
+  expect(fetch).toHaveBeenCalledOnce();expect(cancel).toHaveBeenCalledOnce()
+ })
+ it('strict JSON reads enforce byte limits at chunk boundaries, including missing length headers',async()=>{
+  expect(await readJsonLimited(new Response('{}'),2,true)).toEqual({})
+  const unicode=JSON.stringify({猫:1}),size=new TextEncoder().encode(unicode).byteLength
+  expect(await readJsonLimited(new Response(unicode),size,true)).toEqual({猫:1})
+  await expect(readJsonLimited(new Response(unicode),size-1,true)).rejects.toBeInstanceOf(ResponseTooLarge)
+  const cancel=vi.fn();let count=0
+  const stream=new ReadableStream({pull(c){if(count++===0)c.enqueue(new TextEncoder().encode('{}'));else c.enqueue(new TextEncoder().encode(' '))},cancel})
+  await expect(readJsonLimited(new Response(stream),2,true)).rejects.toBeInstanceOf(ResponseTooLarge)
+  expect(cancel).toHaveBeenCalledOnce()
+  await expect(readJsonLimited(new Response('{}',{headers:{'content-length':'3'}}),2,true)).rejects.toBeInstanceOf(ResponseTooLarge)
  })
  it('new methods use the same provider store and leave chat contract version unchanged',async()=>{
   const c=createDefaultConfig();c.providers=[target.provider];c.models=[target.model];c.default_model='chat'

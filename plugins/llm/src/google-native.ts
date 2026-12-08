@@ -9,6 +9,8 @@ import type { GoogleNativeRequest, GoogleSearchResult, GoogleImageResult } from 
 export type { GoogleNativeRequest, GoogleSearchResult, GoogleImageResult } from './contract.js'
 const API = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 const API_REVISION = '2026-05-20'
+export const GOOGLE_IMAGE_MAX_BYTES=4*1024*1024
+export const GOOGLE_IMAGE_RESPONSE_BYTES=6*1024*1024
 export function googleBody(kind: 'search' | 'image', model: string, prompt: string) {
   return {
     model:model.replace(/^models\//,''), input: prompt, store: false,
@@ -64,13 +66,15 @@ export function parseGoogleImage(json: unknown): GoogleImageResult {
   const images=blocks.filter(x=>x.type==='image' && typeof x.data==='string')
   if(images.length!==1)imageFailure(images.length ? 'image_multiple' : 'image_missing','需要一张生成图片；请确认选用了生图模型')
   const b=images[0]!, data=b.data as string, mime=b.mime_type
-  if(data.length>1600000)imageFailure('image_too_large','生成图片大小超出上限')
+  if(data.length>4*Math.ceil(GOOGLE_IMAGE_MAX_BYTES/3))imageFailure('image_too_large','生成图片大小超出上限')
   if(!['image/png','image/jpeg','image/webp'].includes(String(mime)))imageFailure('image_mime','生成图片格式不受支持')
   if(data.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))imageFailure('image_encoding','图片编码无效')
   let prefix='';try{prefix=atob(data.slice(0,Math.min(64,data.length)))}catch{imageFailure('image_encoding','图片编码无效')}
   const valid=mime==='image/png'?prefix.startsWith('\x89PNG\r\n\x1a\n'):mime==='image/jpeg'?prefix.startsWith('\xff\xd8\xff'):prefix.startsWith('RIFF')&&prefix.slice(8,12)==='WEBP'
   if(!valid)imageFailure('image_signature','图片内容与格式不匹配')
-  return {base64:data,mimeType:String(mime),byteSize:data.length*3/4-(data.endsWith('==')?2:data.endsWith('=')?1:0)}
+  const byteSize=data.length*3/4-(data.endsWith('==')?2:data.endsWith('=')?1:0)
+  if(byteSize>GOOGLE_IMAGE_MAX_BYTES)imageFailure('image_too_large','生成图片大小超出上限')
+  return {base64:data,mimeType:String(mime),byteSize}
 }
 export async function googleNative(kind:'search'|'image', target:{provider:ProviderConfig;model:ModelConfig}, request:GoogleNativeRequest, transport:TransportOptions) {
   if(typeof request.prompt!=='string'||!request.prompt.trim()||request.prompt.length>(kind==='search'?1500:4000))throw new LLMError('bad_request','缺少有效的搜索词或绘图描述')
@@ -80,9 +84,9 @@ export async function googleNative(kind:'search'|'image', target:{provider:Provi
   let json:unknown
   try {
     json=await fetchJson({url:API,init:{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':target.provider.api_key,'Api-Revision':API_REVISION},body:JSON.stringify(googleBody(kind,target.model.model,request.prompt.trim()))}},
-    {...transport,timeoutMs:timeout,maxRetries:0,signal:request.signal})
+    {...transport,timeoutMs:timeout,maxRetries:0,signal:request.signal,...(kind==='image'?{responseMaxBytes:GOOGLE_IMAGE_RESPONSE_BYTES}:{})})
   } catch(error) {
-    if(kind==='image' && error instanceof LLMError && error.code==='bad_response')imageFailure('image_response_unreadable','Google 生图响应无法解析或超过响应大小上限')
+    if(kind==='image' && error instanceof LLMError && error.code==='bad_response')imageFailure(error.detail==='response_limit'?'image_response_too_large':'image_response_invalid',error.detail==='response_limit'?'Google 生图响应超过大小上限':'Google 生图响应不是有效 JSON')
     throw error
   }
   return kind==='search'?parseGoogleSearch(json):parseGoogleImage(json)

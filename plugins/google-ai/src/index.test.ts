@@ -78,7 +78,7 @@ describe('Google tools and real SQLite quota',()=>{
   const info=vi.spyOn(x.ctx.logger,'info')
   x.native.generateImage.mockRejectedValue(Object.assign(new Error('secret response payload'),{code:'bad_response',detail:'image_too_large'}))
   const result=await run('image',x.call)
-  expect(result.error?.message).toContain('1.2 MB')
+  expect(result.error?.message).toContain('4 MiB')
   expect(info).toHaveBeenCalledWith('Google 能力调用未完成',expect.objectContaining({kind:'image',code:'bad_response',reason:'image_too_large',elapsed_ms:expect.any(Number)}))
   const y=setup();await y.ctx.db.exec(DDL)
   const log=vi.spyOn(y.ctx.logger,'info')

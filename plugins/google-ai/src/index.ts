@@ -40,10 +40,12 @@ export async function run(kind:'search'|'image',call:Call):Promise<PluginToolRes
       timeout:'Google 请求超时；未自动重试，本次仍计入额度',aborted:'请求已取消，本次不自动重试',rate_limit:'Google 项目配额不足或请求过于频繁',bad_response:'Google 未返回有效来源或图片，请检查模型和账号能力'}
     const imageReasons:Record<string,string>={
       native_incomplete:'Google 生图请求未完成或已被拒绝；未自动重试',
-      image_response_unreadable:'Google 生图响应无法解析或超过 2 MB 响应上限；未自动重试',
+      image_response_unreadable:'LLM 仍返回旧版生图解析错误，请确认已升级 LLM 接口；未自动重试',
+      image_response_too_large:'Google 生图响应超过 6 MiB 上限；未自动重试',
+      image_response_invalid:'Google 生图接口返回的内容不是有效 JSON；未自动重试',
       image_missing:'Google 没有返回内联图片，请检查 image 别名对应的实际生图模型；未自动重试',
       image_multiple:'Google 返回了多张图片，本插件仅接受一张；未自动重试',
-      image_too_large:'Google 返回的图片超过约 1.2 MB 上限；请确认已升级 LLM 以请求 JPEG，未自动重试',
+      image_too_large:'Google 返回的图片超过 4 MiB 上限；未自动重试',
       image_mime:'Google 返回的图片格式不受支持；仅接受 PNG、JPEG、WebP',
       image_encoding:'Google 返回的图片编码无效；未自动重试',
       image_signature:'Google 返回的图片内容与声明格式不匹配；未自动重试',
