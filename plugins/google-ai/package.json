@@ -1,5 +1,5 @@
 {
-  "name": "qflarebot-plugin-google-ai", "version": "0.1.0", "type": "module", "license": "MIT",
+  "name": "qflarebot-plugin-google-ai", "version": "0.1.1", "type": "module", "license": "MIT",
   "description": "Google 官方联网搜索与 Gemini AI 生图，复用 LLM 中的官方密钥",
   "keywords": ["qflarebot-plugin"],
   "scripts": {"build":"qqbot-plugin build","typecheck":"tsc --noEmit","test":"vitest run --root ../.. plugins/google-ai"},

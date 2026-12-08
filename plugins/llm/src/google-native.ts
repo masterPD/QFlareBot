@@ -12,7 +12,7 @@ const API_REVISION = '2026-05-20'
 export function googleBody(kind: 'search' | 'image', model: string, prompt: string) {
   return {
     model:model.replace(/^models\//,''), input: prompt, store: false,
-    ...(kind === 'search' ? {tools:[{type:'google_search'}]} : {response_format:{type:'image',aspect_ratio:'1:1',image_size:'1K'}}),
+    ...(kind === 'search' ? {tools:[{type:'google_search'}]} : {response_format:{type:'image',mime_type:'image/jpeg',aspect_ratio:'1:1',image_size:'1K'}}),
   }
 }
 function safeLink(value: unknown): string | null {
@@ -34,8 +34,11 @@ function suggestions(html: unknown): Array<{title:string;url:string}> {
   }
   return out
 }
+function imageFailure(reason: string, message: string): never {
+  throw new LLMError('bad_response', message, { detail: reason })
+}
 function output(json: unknown): {steps: Record<string,unknown>[]; blocks: Record<string,unknown>[]} {
-  if(!isRecord(json) || json.status && json.status!=='completed')throw new LLMError('bad_response','Google 请求未完成')
+  if(!isRecord(json) || json.status && json.status!=='completed')throw new LLMError('bad_response','Google 请求未完成',{detail:'native_incomplete'})
   const steps=Array.isArray(json.steps)?json.steps.filter(isRecord):[]
   const blocks=steps.filter(x=>x.type==='model_output').flatMap(x=>Array.isArray(x.content)?x.content.filter(isRecord):[])
   return {steps,blocks}
@@ -59,12 +62,14 @@ export function parseGoogleSearch(json: unknown): GoogleSearchResult {
 export function parseGoogleImage(json: unknown): GoogleImageResult {
   const {blocks}=output(json)
   const images=blocks.filter(x=>x.type==='image' && typeof x.data==='string')
-  if(images.length!==1)throw new LLMError('bad_response','需要一张生成图片；请确认选用了生图模型')
+  if(images.length!==1)imageFailure(images.length ? 'image_multiple' : 'image_missing','需要一张生成图片；请确认选用了生图模型')
   const b=images[0]!, data=b.data as string, mime=b.mime_type
-  if(!['image/png','image/jpeg','image/webp'].includes(String(mime))||data.length>1600000||data.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))throw new LLMError('bad_response','生成图片格式或大小不受支持')
-  let prefix='';try{prefix=atob(data.slice(0,Math.min(64,data.length)))}catch{throw new LLMError('bad_response','图片编码无效')}
+  if(data.length>1600000)imageFailure('image_too_large','生成图片大小超出上限')
+  if(!['image/png','image/jpeg','image/webp'].includes(String(mime)))imageFailure('image_mime','生成图片格式不受支持')
+  if(data.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))imageFailure('image_encoding','图片编码无效')
+  let prefix='';try{prefix=atob(data.slice(0,Math.min(64,data.length)))}catch{imageFailure('image_encoding','图片编码无效')}
   const valid=mime==='image/png'?prefix.startsWith('\x89PNG\r\n\x1a\n'):mime==='image/jpeg'?prefix.startsWith('\xff\xd8\xff'):prefix.startsWith('RIFF')&&prefix.slice(8,12)==='WEBP'
-  if(!valid)throw new LLMError('bad_response','图片内容与格式不匹配')
+  if(!valid)imageFailure('image_signature','图片内容与格式不匹配')
   return {base64:data,mimeType:String(mime),byteSize:data.length*3/4-(data.endsWith('==')?2:data.endsWith('=')?1:0)}
 }
 export async function googleNative(kind:'search'|'image', target:{provider:ProviderConfig;model:ModelConfig}, request:GoogleNativeRequest, transport:TransportOptions) {
@@ -72,7 +77,13 @@ export async function googleNative(kind:'search'|'image', target:{provider:Provi
   let url:URL;try{url=new URL(target.provider.base_url)}catch{throw new LLMError('config','Google 官方供应商地址无效')}
   if(url.origin!=='https://generativelanguage.googleapis.com'||url.username||url.password||!target.provider.api_key)throw new LLMError('unsupported','原生功能仅支持已配置密钥的 Google 官方供应商')
   const timeout=Math.min(18000,Math.max(1000,Number.isFinite(request.timeout_ms)?request.timeout_ms!:15000))
-  const json=await fetchJson({url:API,init:{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':target.provider.api_key,'Api-Revision':API_REVISION},body:JSON.stringify(googleBody(kind,target.model.model,request.prompt.trim()))}},
+  let json:unknown
+  try {
+    json=await fetchJson({url:API,init:{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':target.provider.api_key,'Api-Revision':API_REVISION},body:JSON.stringify(googleBody(kind,target.model.model,request.prompt.trim()))}},
     {...transport,timeoutMs:timeout,maxRetries:0,signal:request.signal})
+  } catch(error) {
+    if(kind==='image' && error instanceof LLMError && error.code==='bad_response')imageFailure('image_response_unreadable','Google 生图响应无法解析或超过响应大小上限')
+    throw error
+  }
   return kind==='search'?parseGoogleSearch(json):parseGoogleImage(json)
 }

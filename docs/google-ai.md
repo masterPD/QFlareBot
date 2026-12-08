@@ -2,7 +2,7 @@
 
 ## 安装范围
 
-适用于已部署 QFlareBot 0.8.4、Agent 0.2.5-proactive.2 的现有机器人。无需重建基础设施。本次升级 LLM 接口到 `0.2.4-google.1`，并安装独立插件 `google-ai` 0.1.0。保留原有聊天模型、人格、共享会话、主动聊天参数与 LLM 配置。安装前导出当前插件清单及配置备份；不要卸载 LLM，以免删除配置。
+适用于已部署 QFlareBot 0.8.4、Agent 0.2.5-proactive.2 的现有机器人。无需重建基础设施。本次升级 LLM 接口到 `0.2.4-google.2`，并安装独立插件 `google-ai` 0.1.1。保留原有聊天模型、人格、共享会话、主动聊天参数与 LLM 配置。安装前导出当前插件清单及配置备份；不要卸载 LLM，以免删除配置。
 
 在后台左侧上方「插件」管理升级/安装，使用本次审查提交的固定 SHA：
 
@@ -58,7 +58,7 @@ git:masterPD/QFlareBot@<本次提交SHA>#plugins/google-ai
 
 - 未进行真实 Google API 调用及真实 QQ 发送验收；模型权限、项目配额、账单和 QQ 图片上传需要安装后各测试一次。不要在聊天中提供密钥。
 - API 请求最多18秒，无后台轮询、无自动重试、`store:false`。用户发起消息的被动回复通道可用时才执行指令，不在权限不足时转为主动推送。
-- 每次一张 1:1、1K 图片；只接受 PNG/JPEG/WebP 内联数据，图片约1.2MB以内、完整 API 响应2MB以内。复杂或较慢的模型可能超时；先尝试速度较快的模型。长任务队列、编辑参考图、多轮改图暂未实现。
+- 每次一张 1:1、1K 图片；请求 JPEG 以减少传输体积，只接受 PNG/JPEG/WebP 内联数据，图片约1.2MB以内、完整 API 响应2MB以内。复杂或较慢的模型可能超时；先尝试速度较快的模型。长任务队列、编辑参考图、多轮改图暂未实现。
 - 搜索输出保留 Google 答案、来源及搜索建议链接；QQ 通过 Markdown 显示，不执行上游 HTML。Agent 工具返回相同数据并提示完整显示。Google 搜索建议的 HTML 小组件被转换为文字链接，尚未验证其满足全部官方显示要求；启用到正式群前核对当前 Google 展示要求及 QQ 实际显示效果，尤其避免 Agent 改写时丢失来源。
 - 新插件仅申请 `net`、`db`；没有新增 Durable Object、R2 或 cron。额度只写现有插件隔离数据库，存储的是哈希计数和短期幂等键，不记录搜索正文或生成图片。日志不包含密钥、提示词或供应商原始错误。应用每日额度不能替代 Google 项目的账单及配额设置。
 - 未启用/群范围提示：核对插件开关和 group_openid。`upgrade_llm`：LLM 仍是旧版。`unknown_model`：别名映射不存在。`unsupported`：供应商不是 Google 官方地址。`bad_response`：缺少搜索来源、模型未返回图片或图片过大。`timeout`：18秒内未完成，不自动重试。`quota_or_busy`：当日额度或同类请求并发限制。
@@ -69,8 +69,12 @@ git:masterPD/QFlareBot@<本次提交SHA>#plugins/google-ai
 
 ## 开发验证与来源
 
-本地完整回归：159个文件、2628项测试通过，包括原 LLM 配置页面、聊天和新功能测试；新增能力覆盖配额并发、跨日、重复调用、取消、错误脱敏、图片限制和真实搜索元数据。LLM源码、LLM页面、Google插件类型检查通过。三个插件联合投影和 Wrangler 离线 dry-run 通过；压缩包约277.48KiB，只有现有 Agent Durable Object。没有调用 Google 或部署生产。
+本地完整回归：159个文件、2632项测试通过，包括原 LLM 配置页面、聊天和新功能测试；新增能力覆盖配额并发、跨日、重复调用、取消、错误脱敏、图片限制和真实搜索元数据。LLM源码、LLM页面、Google插件类型检查通过。三个插件联合投影和 Wrangler 离线 dry-run 通过；压缩包约278.07KiB，只有现有 Agent Durable Object。没有调用 Google 或部署生产。
 
 LLM 上游0.2.4：`clown145/qflarebot-plugin-llm`，提交 `8b9311e19285baf58fead64dd932e7d527e52e8b`，保留MIT许可。Google适配使用官方 Interactions API，固定官方域名及 API 修订 `2026-05-20`。
 
 官方资料：[Google Search grounding](https://aistudio.google.com/docs/google-search)、[Gemini 生图](https://aistudio.google.com/docs/image-generation)、[搜索相关使用及展示条款](https://aistudio.google.com/docs/terms#grounding-with-google-search)。
+
+## 生图返回排查更新
+
+LLM `0.2.4-google.2` 明确请求 JPEG；Google 插件 `0.1.1` 为无内联图片、多个图片、超大图片、格式/编码/文件头不匹配、请求未完成、响应无法解析分别提供固定错误说明，并记录错误码、固定原因码及耗时。不会记录原始响应、图片数据或提示词。现有截图的通用错误不能证明具体原因；这是兼容性改进及诊断更新，仍需一次真实生成验证。大小上限和无自动重试策略不变。搜索成功后保留实际使用的搜索别名，例如 `search`，不要因升级恢复为聊天模型。

@@ -18,6 +18,7 @@ export async function run(kind:'search'|'image',call:Call):Promise<PluginToolRes
   if(signal.aborted)return {status:'cancelled',error:{code:'cancelled',message:'请求已取消',retryable:false}}
   const remaining=Math.floor(call.deadline-Date.now()-2000)
   if(remaining<3000)return failure('budget','本次剩余时间不足，请重新明确发起请求')
+  const started=Date.now()
   let token:string|undefined
   try {
     const llm=ctx.service<GoogleService>('llm')
@@ -37,9 +38,21 @@ export async function run(kind:'search'|'image',call:Call):Promise<PluginToolRes
     const messages:Record<string,string>={duplicate_call:'这个调用已处理或结果未知，不会自动重复扣费',quota_or_busy:'已达每日上限或同类请求正在执行，请稍后发起新请求',
       unknown_model:'模型别名不存在，请检查 Google AI 配置',unsupported:'需使用 Google 官方供应商及支持的模型',auth:'Google 密钥权限不足，请在 LLM 接口中检查',
       timeout:'Google 请求超时；未自动重试，本次仍计入额度',aborted:'请求已取消，本次不自动重试',rate_limit:'Google 项目配额不足或请求过于频繁',bad_response:'Google 未返回有效来源或图片，请检查模型和账号能力'}
+    const imageReasons:Record<string,string>={
+      native_incomplete:'Google 生图请求未完成或已被拒绝；未自动重试',
+      image_response_unreadable:'Google 生图响应无法解析或超过 2 MB 响应上限；未自动重试',
+      image_missing:'Google 没有返回内联图片，请检查 image 别名对应的实际生图模型；未自动重试',
+      image_multiple:'Google 返回了多张图片，本插件仅接受一张；未自动重试',
+      image_too_large:'Google 返回的图片超过约 1.2 MB 上限；请确认已升级 LLM 以请求 JPEG，未自动重试',
+      image_mime:'Google 返回的图片格式不受支持；仅接受 PNG、JPEG、WebP',
+      image_encoding:'Google 返回的图片编码无效；未自动重试',
+      image_signature:'Google 返回的图片内容与声明格式不匹配；未自动重试',
+    }
+    const detail=error&&typeof error==='object'&&'detail' in error?error.detail:undefined
+    const reason=kind==='image'&&code==='bad_response'&&typeof detail==='string'&&Object.hasOwn(imageReasons,detail)?detail:undefined
     const safe=Object.hasOwn(messages,code)?code:'unavailable'
-    ctx.logger.info('Google 能力调用未完成',{kind,code:safe})
-    return failure(safe,messages[safe]??'Google 服务暂不可用，请查看配置；没有自动重试')
+    ctx.logger.info('Google 能力调用未完成',{kind,code:safe,...(reason?{reason}:{}),elapsed_ms:Math.max(0,Date.now()-started)})
+    return failure(safe,reason?imageReasons[reason]!:messages[safe]??'Google 服务暂不可用，请查看配置；没有自动重试')
   } finally {if(token)await release(ctx.db,kind,token).catch(()=>undefined)}
 }
 async function command(kind:'search'|'image',session:Session,ctx:PluginContext<Config>,text:string) {

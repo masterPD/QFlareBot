@@ -61,6 +61,33 @@ describe('Google official native capabilities',()=>{
   expect(fetch).not.toHaveBeenCalled()
   expect(()=>parseGoogleImage({steps:[{type:'model_output',content:[{type:'image',mime_type:'image/png',data:'A'.repeat(1600004)}]}]})).toThrow('大小')
  })
+ it('requests compact JPEG and accepts a JPEG signature',async()=>{
+  const jpeg={status:'completed',steps:[{type:'model_output',content:[{type:'image',mime_type:'image/jpeg',data:btoa('\xff\xd8\xff'+'x'.repeat(69))}]}]}
+  const fetch=vi.fn().mockResolvedValue(new Response(JSON.stringify(jpeg)))
+  const result=await googleNative('image',target,{prompt:'cat'},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000},timeoutMs:18000,maxRetries:0})
+  expect('mimeType' in result && result.mimeType).toBe('image/jpeg')
+  expect(JSON.parse(fetch.mock.calls[0]![1].body).response_format).toEqual({type:'image',mime_type:'image/jpeg',aspect_ratio:'1:1',image_size:'1K'})
+ })
+ it('distinguishes missing, multiple, oversized, malformed and mismatched images with fixed reason codes',()=>{
+  const cases=[
+   [[], 'image_missing'],
+   [[...image.steps[0]!.content,...image.steps[0]!.content], 'image_multiple'],
+   [[{type:'image',mime_type:'image/png',data:'A'.repeat(1600004)}], 'image_too_large'],
+   [[{type:'image',mime_type:'image/svg+xml',data:'AAAA'}], 'image_mime'],
+   [[{type:'image',mime_type:'image/png',data:'%%%='}], 'image_encoding'],
+   [[{type:'image',mime_type:'image/png',data:btoa('not an image')}], 'image_signature'],
+  ] as const
+  for(const [content,detail] of cases) {
+   let caught:unknown
+   try {parseGoogleImage({status:'completed',steps:[{type:'model_output',content}]})}catch(error){caught=error}
+   expect(caught).toMatchObject({code:'bad_response',detail})
+  }
+ })
+ it('reports an unreadable or truncated image response without leaking its contents',async()=>{
+  const fetch=vi.fn().mockResolvedValue(new Response('{"secret":"'+key))
+  await expect(googleNative('image',target,{prompt:'cat'},{fetch,logger,context:{provider:'g',alias:'chat',timeoutMs:18000,apiKey:key},timeoutMs:18000,maxRetries:0})).rejects.toMatchObject({code:'bad_response',detail:'image_response_unreadable'})
+  expect(fetch).toHaveBeenCalledOnce()
+ })
  it('new methods use the same provider store and leave chat contract version unchanged',async()=>{
   const c=createDefaultConfig();c.providers=[target.provider];c.models=[target.model];c.default_model='chat'
   const fetch=vi.fn().mockResolvedValue(new Response(JSON.stringify(image)))

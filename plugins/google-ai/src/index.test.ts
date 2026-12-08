@@ -73,6 +73,19 @@ describe('Google tools and real SQLite quota',()=>{
   x.native.generateImage.mockRejectedValue(new Error('secret-token-123'))
   expect(JSON.stringify(await run('image',x.call))).not.toContain('secret-token-123')
  })
+ it('shows only allowlisted image failure reasons and logs elapsed time without raw error data',async()=>{
+  const x=setup();await x.ctx.db.exec(DDL)
+  const info=vi.spyOn(x.ctx.logger,'info')
+  x.native.generateImage.mockRejectedValue(Object.assign(new Error('secret response payload'),{code:'bad_response',detail:'image_too_large'}))
+  const result=await run('image',x.call)
+  expect(result.error?.message).toContain('1.2 MB')
+  expect(info).toHaveBeenCalledWith('Google 能力调用未完成',expect.objectContaining({kind:'image',code:'bad_response',reason:'image_too_large',elapsed_ms:expect.any(Number)}))
+  const y=setup();await y.ctx.db.exec(DDL)
+  const log=vi.spyOn(y.ctx.logger,'info')
+  y.native.generateImage.mockRejectedValue(Object.assign(new Error('secret response payload'),{code:'bad_response',detail:'secret-key-in-detail'}))
+  expect(JSON.stringify(await run('image',y.call))).not.toMatch(/secret|payload/)
+  expect(JSON.stringify(log.mock.calls)).not.toMatch(/secret|payload/)
+ })
  it('Shanghai midnight resets daily counters but cannot bypass an in-flight lease',async()=>{
   const x=setup();await x.ctx.db.exec(DDL)
   const before=Date.parse('2026-12-08T15:59:59Z'),caps={global:1,user:1,group:1}
