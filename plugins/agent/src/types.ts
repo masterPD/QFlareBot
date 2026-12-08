@@ -15,6 +15,8 @@ export type ConversationKey = string
 export interface InboundMessage {
   /** Host-verified human sender; old queued messages cannot open a followup window. */
   followupEligible?: boolean
+  /** Bounded ingress snapshot, only for the current run; excluded from long-term history input. */
+  groupContext?: import('./proactive/state.js').Line[]
 
   /** 框架签发，随任务持久化。禁止放进模型提示词或日志。 */
   toolInvocation?: import('@qqbot/sdk').ToolInvocation

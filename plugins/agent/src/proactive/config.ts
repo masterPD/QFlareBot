@@ -1,4 +1,5 @@
 export interface ProactiveConfig {
+  wakeContextEnabled: boolean
   followupEnabled: boolean
   followupSeconds: number
   followupLimit: number
@@ -15,6 +16,7 @@ export interface ProactiveConfig {
   timezone: string
 }
 export const proactiveDefaults: ProactiveConfig = {
+  wakeContextEnabled: true,
   followupEnabled: false, followupSeconds: 60, followupLimit: 3, followupIntervalSeconds: 10,
   enabled: false, groups: [], botUsers: [], probability: 0.05,
   cooldownSeconds: 60, contextLimit: 30, dailyLimit: 100,
@@ -27,7 +29,7 @@ export function proactiveConfig(value: unknown): ProactiveConfig | null {
   for (const k of ['groups', 'botUsers'] as const) {
     if (!Array.isArray(c[k]) || c[k].some(x => typeof x !== 'string' || !x.trim() || x.length > 128)) return null
   }
-  if (typeof c.followupEnabled !== 'boolean') return null
+  if (typeof c.followupEnabled !== 'boolean' || typeof c.wakeContextEnabled !== 'boolean') return null
   if (!c.groups.length || c.groups.length > 20 || c.botUsers.length > 100) return null
   if (!Number.isFinite(c.probability) || c.probability < 0 || c.probability > 0.05) return null
   for (const [k, min, max] of [
@@ -44,6 +46,7 @@ export function localDay(now: number, timezone: string): string {
 export const proactiveSchema = {
   type: 'object', title: '主动聊天（默认关闭，先设置群白名单）', additionalProperties: false,
   properties: {
+    wakeContextEnabled: { type: 'boolean', title: '普通 @/前缀唤醒参考最近群聊（同一白名单群）', default: true },
     followupEnabled: { type: 'boolean', title: '启用连续对话（同一群友）', default: false },
     followupSeconds: { type: 'integer', title: '连续对话窗口（秒，每次成功回复后续期）', minimum: 10, maximum: 120, default: 60 },
     followupLimit: { type: 'integer', title: '每个窗口最多自动跟进轮数（沉默也计一轮）', minimum: 1, maximum: 5, default: 3 },

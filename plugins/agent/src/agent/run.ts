@@ -1,3 +1,4 @@
+import { proactiveConfig } from '../proactive/config.js'
 import { isToolDisabled, filterAllowedTools } from '../tools/catalog.js'
 /**
  * 一次 run 的执行编排：装上下文 → 跑 loop → 回复 → 收尾。
@@ -264,7 +265,14 @@ async function runLoopOnce(input: {
     await listActiveFragments(ctx.db).catch(() => []),
   )
 
-  const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
+  const wakeConfig = proactiveConfig(config.proactive)
+  const contextMessage = {...effectiveMessage, groupContext:
+    wakeConfig?.wakeContextEnabled && !config.isolate_sessions && effectiveMessage.scene === 'group' &&
+    wakeConfig.groups.includes(effectiveMessage.targetId) && effectiveMessage.followupEligible === true &&
+    !wakeConfig.botUsers.includes(effectiveMessage.userId)
+      ? effectiveMessage.groupContext?.filter(line => Date.now()-line.at < 3600_000 &&
+          (!line.userId || !wakeConfig.botUsers.includes(line.userId))) : undefined}
+  const messages = input.checkpoint?.messages ?? buildMessages(contextMessage, history, {
     systemPrompt: config.system_prompt,
     ...(persona.prompt ? { personaPrompt: persona.prompt } : {}),
     timezone: config.timezone,

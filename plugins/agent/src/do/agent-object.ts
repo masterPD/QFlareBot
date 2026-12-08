@@ -1,5 +1,5 @@
 import { proactiveConfig, localDay } from '../proactive/config.js'
-import { observe, authorize, emptyGroup, openWindow, finish, type ReplyAnchor, type GroupState, type GlobalState, type Observe } from '../proactive/state.js'
+import { observe, authorize, emptyGroup, openWindow, finish, type Line, type ReplyAnchor, type GroupState, type GlobalState, type Observe } from '../proactive/state.js'
 /**
  * 每个会话一个 Durable Object：**只做会话串行化、run 队列与会话历史**。
  *
@@ -162,6 +162,19 @@ export class Agent extends PluginDurableObject {
       await writeValue(storage, key, state)
       await storage.put('proactive:global', global)
       return result
+    })
+  }
+  /** Read-only background snapshot; no model decision, quota reservation or cross-group reads. */
+  async proactiveContext(group: string, rawConfig: unknown, before: number, excludeId: string): Promise<Line[]> {
+    const c = proactiveConfig(rawConfig)
+    if (!c || !c.wakeContextEnabled || !c.groups.includes(group) || !Number.isFinite(before)) return []
+    const now = Date.now()
+    if (before > now + 10_000 || now - before > 120_000) return []
+    return this.ctx.storage.transaction(async storage => {
+      const state = await readValue<GroupState>(storage, `proactive:group:${group}`)
+      return (state?.lines ?? []).filter(line => line.id !== excludeId && line.at <= before &&
+        now - line.at < 3600_000 && (!line.userId || !c.botUsers.includes(line.userId)))
+        .sort((a,b) => a.at-b.at).slice(-c.contextLimit).map(line => ({...line,text:line.text.slice(0,500)}))
     })
   }
   async proactiveAuthorize(group: string, token: string, rawConfig: unknown, text = '') {
