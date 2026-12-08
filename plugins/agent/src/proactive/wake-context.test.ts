@@ -5,6 +5,7 @@ import {makeObject} from '../do/agent-test-object.js'
 import {proactiveDefaults} from './config.js'
 import {proactiveChat,wakeGroupContext} from './chat.js'
 import {emptyGroup} from './state.js'
+import {writeValue} from '../do/large-value.js'
 import {buildMessages} from '../agent/context.js'
 import type {InboundMessage} from '../types.js'
 afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
@@ -52,6 +53,16 @@ describe('ordinary wake group context',()=>{
   expect(await x.obj.proactiveContext('g',x.c.proactive,x.now-121000,'current')).toEqual([])
   state.lines=[];await x.storage.put('proactive:group:g',state)
   expect(rows).toHaveLength(30)
+ })
+ it('reads chunked coordinator state in one storage transaction',async()=>{
+  const x=setup(),state=emptyGroup('test')
+  state.lines=Array.from({length:30},(_,i)=>({id:String(i),text:'长'.repeat(500),at:x.now-30+i}))
+  state.seen=Array.from({length:1000},(_,i)=>({id:'seen-'+i,at:x.now}))
+  await x.storage.transaction(tx=>writeValue(tx,'proactive:group:g',state))
+  expect(await x.storage.get('proactive:group:g')).toMatchObject({chunkedValue:true})
+  const transaction=vi.spyOn(x.storage,'transaction')
+  expect(await wakeGroupContext(x.session,x.ctx,x.c)).toHaveLength(30)
+  expect(transaction).toHaveBeenCalledOnce()
  })
  it('keeps a bot message out of the captured background as well as automatic triggers',async()=>{
   const x=setup()

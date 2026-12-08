@@ -170,10 +170,12 @@ export class Agent extends PluginDurableObject {
     if (!c || !c.wakeContextEnabled || !c.groups.includes(group) || !Number.isFinite(before)) return []
     const now = Date.now()
     if (before > now + 10_000 || now - before > 120_000) return []
-    const state = await readValue<GroupState>(this.ctx.storage, `proactive:group:${group}`)
-    return (state?.lines ?? []).filter(line => line.id !== excludeId && line.at <= before &&
-      now - line.at < 3600_000 && (!line.userId || !c.botUsers.includes(line.userId)))
-      .sort((a,b) => a.at-b.at).slice(-c.contextLimit).map(line => ({...line,text:line.text.slice(0,500)}))
+    return this.ctx.storage.transaction(async storage => {
+      const state = await readValue<GroupState>(storage, `proactive:group:${group}`)
+      return (state?.lines ?? []).filter(line => line.id !== excludeId && line.at <= before &&
+        now - line.at < 3600_000 && (!line.userId || !c.botUsers.includes(line.userId)))
+        .sort((a,b) => a.at-b.at).slice(-c.contextLimit).map(line => ({...line,text:line.text.slice(0,500)}))
+    })
   }
   async proactiveAuthorize(group: string, token: string, rawConfig: unknown, text = '') {
     const c = proactiveConfig(rawConfig)
