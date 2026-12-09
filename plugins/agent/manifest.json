@@ -1,6 +1,6 @@
 {
   "name": "agent",
-  "version": "0.2.5-proactive.3",
+  "version": "0.2.5-proactive.4",
   "apiVersion": 2,
   "permissions": [
     "net",
@@ -191,6 +191,12 @@
         "title": "主动聊天（默认关闭，先设置群白名单）",
         "additionalProperties": false,
         "properties": {
+          "decisionModel": {
+            "type": "string",
+            "title": "主动/连续聊天专用模型别名（留空沿用 Agent，建议快速文本模型）",
+            "maxLength": 128,
+            "default": ""
+          },
           "wakeContextEnabled": {
             "type": "boolean",
             "title": "普通 @/前缀唤醒参考最近群聊（同一白名单群）",
@@ -246,8 +252,9 @@
           },
           "probability": {
             "type": "number",
+            "title": "主动聊天判断概率（0.15 表示 15%，最多 20%）",
             "minimum": 0,
-            "maximum": 0.05,
+            "maximum": 0.2,
             "default": 0.05
           },
           "cooldownSeconds": {
@@ -513,6 +520,7 @@
   },
   "defaultConfig": {
     "proactive": {
+      "decisionModel": "",
       "wakeContextEnabled": true,
       "followupEnabled": false,
       "followupSeconds": 60,
