@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { definePlugin, type Manifest } from '@qqbot/sdk'
 import { BUILD_COMMAND, BUILD_PATH_EXCLUDES, DEPLOY_COMMAND } from '@qqbot/projector'
+import { issueSession } from './auth.js'
 import { createRuntime } from './runtime.js'
 import {
   addPendingCleanup,
@@ -14,6 +15,7 @@ import {
 import { resetSnapshotCache } from './store.js'
 import { resetLifecycle } from './lifecycle.js'
 import { resetEventsSchema } from './events.js'
+import { CLEANUP_BACKOFF_MS, resetCleanupBackoff } from './uninstall.js'
 import { createEnv, createExecutionContext, createManifestD1 } from './testing/mocks.js'
 import type { ScheduledController } from '@cloudflare/workers-types'
 
@@ -109,6 +111,16 @@ function setup(overrides: Record<string, unknown> = {}, plugins: Parameters<type
       'raw.githubusercontent.com/me/qqbot-plugin-greeter2/a0b1c2d3e5/manifest.json': declaredManifest({ name: 'greeter2', services: ['greet'] }),
       'raw.githubusercontent.com/me/qqbot-plugin-curious/c3d4e5f6a8/manifest.json': declaredManifest({ name: 'curious', depends: { greet: 'optional' } }),
       'raw.githubusercontent.com/me/qqbot-plugin-tools/c3d4e5f6a9/manifest.json': declaredManifest({ name: 'tools-client', depends: { 'core.tools': '*' } }),
+      'raw.githubusercontent.com/me/qqbot-plugin-help/c3d4e5f6ac/manifest.json': declaredManifest({
+        name: 'help-client',
+        apiVersion: 7,
+        depends: { 'core.commands': '*' },
+      }),
+      'raw.githubusercontent.com/me/qqbot-plugin-help-opt/c3d4e5f6ad/manifest.json': declaredManifest({
+        name: 'help-opt',
+        apiVersion: 7,
+        depends: { 'core.commands': 'optional' },
+      }),
       // 同名、别家仓库
       'raw.githubusercontent.com/other/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
       'raw.githubusercontent.com/me/qqbot-plugin-chatty/c0d1e2f3a4/manifest.json': declaredManifest({
@@ -157,6 +169,7 @@ beforeEach(() => {
   resetLifecycle()
   resetEventsSchema()
   resetManifestSchema()
+  resetCleanupBackoff()
 })
 
 describe('GET /admin/build-manifest', () => {
@@ -439,7 +452,7 @@ describe('自部署触发与状态同步', () => {
   })
 
   it('Cron 自动收敛账本——不再只在有人打开面板时才同步', async () => {
-    const { call, env, runtime } = setup()
+    const { call, env, runtime, db } = setup()
     // 装一个插件：账本里留下 install + build 两条 building 记录
     await call('/admin/manifest/plugins', {
       method: 'POST',
@@ -447,13 +460,16 @@ describe('自部署触发与状态同步', () => {
       body: JSON.stringify({ source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' }),
     })
 
+    const ctx = createExecutionContext()
     await runtime.scheduled!(
-      { scheduledTime: Date.now(), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      { scheduledTime: syncMinute(), cron: '* * * * *', noRetry() {} } as ScheduledController,
       env,
-      createExecutionContext(),
+      ctx,
     )
+    await ctx.flush()
 
     // 没有打开过面板，状态也该回填好了
+    expect([...db.installs.values()].every((b) => b.status === 'ok' && b.cf_status === 'success')).toBe(true)
     const { builds } = (await (await call('/admin/builds', { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as {
       builds: Array<{ status: string; cfStatus: string | null }>
     }
@@ -462,11 +478,13 @@ describe('自部署触发与状态同步', () => {
 
   it('账本里没有进行中的记录时，Cron 不发任何请求', async () => {
     const { env, runtime, triggerWrites } = setup({ CF_DEFAULT_DOMAIN: 'qqbot.workers.dev' })
+    const ctx = createExecutionContext()
     await runtime.scheduled!(
-      { scheduledTime: Date.now(), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      { scheduledTime: syncMinute(), cron: '* * * * *', noRetry() {} } as ScheduledController,
       env,
-      createExecutionContext(),
+      ctx,
     )
+    await ctx.flush()
     // 在途查询返回空时，连 trigger 自配置都不该被触发。
     expect(triggerWrites).toEqual([])
   })
@@ -1262,6 +1280,16 @@ describe('只提醒、不拦的情况（以前能装的现在照样能装）', (
     expect(JSON.stringify(data.warnings ?? [])).not.toContain('core.tools')
   })
 
+  it('core.commands 是框架内置依赖，必需与可选声明均不报错、不产生缺提供者警告', async () => {
+    const { call } = setup()
+    for (const source of ['git:me/qqbot-plugin-help@c3d4e5f6ac', 'git:me/qqbot-plugin-help-opt@c3d4e5f6ad']) {
+      const { res, data } = await install(call, { source, dryRun: true })
+      expect(res.status).toBe(200)
+      expect(data.ok).toBe(true)
+      expect(JSON.stringify(data.warnings ?? [])).not.toContain('core.commands')
+    }
+  })
+
   it('可选依赖没人提供：照装，提醒相关功能暂时用不了', async () => {
     const { call } = setup()
     const { res, data } = await install(call, { source: 'git:me/qqbot-plugin-curious@c3d4e5f6a8' })
@@ -1565,10 +1593,19 @@ describe('预检列出插件的第三方依赖', () => {
 
 // ---------- 以下覆盖审查确认过的一批修复 ----------
 
+/** 对齐到当前时刻最近的 3 分钟整点，使 syncBuildLedgerOnSchedule 命中同步窗口 */
+function syncMinute(): number {
+  return Math.floor(Date.now() / 180_000) * 180_000
+}
+
 /** 跑一次 Cron，并等 waitUntil 里的后台任务（账本同步、卸载收尾）跑完 */
-async function cronTick(runtime: ReturnType<typeof createRuntime>, env: ReturnType<typeof setup>['env']) {
+async function cronTick(
+  runtime: ReturnType<typeof createRuntime>,
+  env: ReturnType<typeof setup>['env'],
+  scheduledTime = syncMinute(),
+) {
   const ctx = createExecutionContext()
-  await runtime.scheduled!({ scheduledTime: Date.now(), cron: '* * * * *', noRetry() {} } as ScheduledController, env, ctx)
+  await runtime.scheduled!({ scheduledTime, cron: '* * * * *', noRetry() {} } as ScheduledController, env, ctx)
   await ctx.flush()
 }
 
@@ -1618,12 +1655,28 @@ describe('Cron 账本同步：只剩不用联网的 pending 时不写 KV', () =>
     expect(calls).toEqual([])
   })
 
-  it('有带 build_uuid 的进行中记录：照旧节流、照旧同步', async () => {
-    const { call, env, runtime } = setup()
+  it('按计划时刻每 3 分钟同步一次：非整 3 分钟跳过 D1/网络查询，同步全程零 KV 读写', async () => {
+    const { call, env, runtime, db } = setup()
     await install(call, { source: HELLO })
-    await cronTick(runtime, env)
-    expect(env.KV.store.has('rt:cf_ledger_synced_at')).toBe(true)
-    expect((await ledger(call)).every((r) => r.status === 'ok')).toBe(true)
+    const kvGet = vi.spyOn(env.KV, 'get')
+    const kvPut = vi.spyOn(env.KV, 'put')
+    const prepare = vi.spyOn(db, 'prepare')
+
+    const base = syncMinute()
+    // 第 +1、+2 分钟跳过账本同步：不查 rt_installs、不写 KV、状态仍为 building
+    await cronTick(runtime, env, base + 60_000)
+    await cronTick(runtime, env, base + 120_000)
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes('FROM rt_installs'))).toHaveLength(0)
+    expect([...db.installs.values()].every((r) => r.status === 'building')).toBe(true)
+    expect(kvGet).not.toHaveBeenCalled()
+    expect(kvPut).not.toHaveBeenCalled()
+
+    // 第 0 分钟（% 3 === 0）：照常同步构建结果，且全程仍不碰 KV
+    await cronTick(runtime, env, base)
+    expect(env.KV.store.has('rt:cf_ledger_synced_at')).toBe(false)
+    expect(kvGet).not.toHaveBeenCalled()
+    expect(kvPut).not.toHaveBeenCalled()
+    expect([...db.installs.values()].every((r) => r.status === 'ok')).toBe(true)
   })
 })
 
@@ -1694,6 +1747,83 @@ describe('构建机端点的鉴权与以前一致', () => {
     expect((await call(`/admin/build-manifest?token=${ADMIN}`)).status).toBe(200)
     expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}` } })).status).toBe(200)
     expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}x` } })).status).toBe(401)
+  })
+
+  it('构建机端点接入登录限流：有效 HMAC 会话令牌不耗额度，原始/错误令牌超限时返回 429', async () => {
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
+    const { call } = setup({ ADMIN_LOGIN_RATE_LIMIT: { limit }, ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60' })
+    const session = await issueSession(ADMIN)
+
+    expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${session}` } })).status).toBe(200)
+    expect((await call('/admin/build-config', { headers: { authorization: `Bearer ${session}` } })).status).toBe(200)
+    expect(limit).not.toHaveBeenCalled()
+
+    const blockedManifest = await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}` } })
+    expect(blockedManifest.status).toBe(429)
+    expect(blockedManifest.headers.get('retry-after')).toBe('60')
+    expect((await call('/admin/build-config', { headers: { authorization: 'Bearer wrong' } })).status).toBe(429)
+    expect((await call('/admin/build-report', { method: 'POST', headers: { authorization: 'Bearer wrong' }, body: '{}' })).status).toBe(429)
+    expect(limit).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('GitHub 外部拉取超时、响应体取消与大小上限', () => {
+  it('拉取声明清单与 commits.atom 传入 AbortSignal，非 2xx 取消响应体，超过 2 MiB 拒绝', async () => {
+    const signals: Array<AbortSignal | null | undefined> = []
+    let cancelled = 0
+    const makeStreamRes = (status: number) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('err'))
+        },
+        cancel() {
+          cancelled++
+        },
+      })
+      return new Response(stream, { status })
+    }
+
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      signals.push(init?.signal)
+      const url = String(input)
+      if (url.includes('404-repo')) return makeStreamRes(404)
+      if (url.includes('huge-manifest')) {
+        return new Response('x'.repeat(2 * 1024 * 1024 + 16), { status: 200 })
+      }
+      if (url.includes('commits.atom')) {
+        return new Response('x'.repeat(2 * 1024 * 1024 + 16), { status: 200 })
+      }
+      return new Response(JSON.stringify(declaredManifest()), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const db = createManifestD1()
+    const env = createEnv({ DB: db })
+    const post = (path: string, body?: unknown) =>
+      runtime.fetch!(
+        new Request(`${BASE}${path}`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+        createExecutionContext(),
+      )
+
+    const notFound = await post('/admin/manifest/plugins', { source: 'git:me/404-repo@a1b2c3d4e5', dryRun: true })
+    expect(notFound.status).toBe(400)
+    expect(cancelled).toBe(2) // root manifest.json + dist/manifest.json 均取消了未读响应体
+
+    const tooBigManifest = await post('/admin/manifest/plugins', { source: 'git:me/huge-manifest@a1b2c3d4e5', dryRun: true })
+    expect(tooBigManifest.status).toBe(400)
+    expect(((await tooBigManifest.json()) as { error: string }).error).toContain('上限')
+
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: 'git:me/huge-atom@a1b2c3d4e5' })
+    const tooBigAtom = await post('/admin/manifest/plugins/hello/check-update')
+    expect(tooBigAtom.status).toBe(502)
+
+    expect(signals.length).toBeGreaterThanOrEqual(4)
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true)
   })
 })
 
@@ -1832,11 +1962,13 @@ describe('卸载清数据：一次删一批，删不完或出错都不再是 500
     expect(db.plugins.has('hello')).toBe(false)
     expect(db.cleanups.get('hello')).toMatchObject({ purge: 1 })
 
-    // 新部署里没它了：每分钟一批，删完才删掉这一行、清快照里的配置
+    // 新部署里没它了：Cron 用更小批次（150/次）分批删，删完才删掉这一行、清快照里的配置
     resetSnapshotCache()
-    await cronTick(emptyDeployment(), env)
-    expect(db.cleanups.has('hello')).toBe(true)
-    expect([...env.KV.store.keys()].filter((k) => k.startsWith('p:hello:'))).toHaveLength(200)
+    for (const expectedLeft of [550, 400, 250, 100]) {
+      await cronTick(emptyDeployment(), env)
+      expect(db.cleanups.has('hello')).toBe(true)
+      expect([...env.KV.store.keys()].filter((k) => k.startsWith('p:hello:'))).toHaveLength(expectedLeft)
+    }
     await cronTick(emptyDeployment(), env)
     expect(db.cleanups.has('hello')).toBe(false)
     expect([...env.KV.store.keys()].filter((k) => k.startsWith('p:hello:'))).toHaveLength(0)
@@ -1899,6 +2031,74 @@ describe('卸载清数据：一次删一批，删不完或出错都不再是 500
     await cronTick(emptyDeployment(), env)
     expect(db.cleanups.size).toBe(0)
     expect(env.KV.store.has('p:second:a')).toBe(false)
+  })
+
+  it('配额/429 报错立刻触发 30 分钟 isolate 退避：不再每分钟消耗 KV.list 且不额外写 KV，到期后恢复重试', async () => {
+    const { env, db } = setup()
+    await addPendingCleanup(db, 'first', true, 1)
+    await addPendingCleanup(db, 'second', true, 2)
+    await env.KV.put('p:first:a', '1')
+    await env.KV.put('p:second:a', '1')
+
+    let failQuota = true
+    const del = env.KV.delete.bind(env.KV)
+    env.KV.delete = (async (key: string) => {
+      if (failQuota && key.startsWith('p:')) throw new Error('KV delete() limit exceeded for the day.')
+      return del(key)
+    }) as typeof env.KV.delete
+    const kvList = vi.spyOn(env.KV, 'list')
+    const kvPut = vi.spyOn(env.KV, 'put')
+    const prepare = vi.spyOn(db, 'prepare')
+
+    const t0 = syncMinute() + 60_000 // 非整 3 分钟，隔离账本同步的 D1 查询
+    await cronTick(emptyDeployment(), env, t0)
+    // 命中配额错立刻中断本轮，不继续尝试 second，也不写任何退避键到 KV
+    expect(kvPut).not.toHaveBeenCalled()
+    expect(db.cleanups.has('first')).toBe(true)
+    expect(db.cleanups.has('second')).toBe(true)
+    const listsAfterFail = kvList.mock.calls.length
+    expect(listsAfterFail).toBeGreaterThan(0)
+
+    // 退避期（30 分钟内）：0 次 KV.list，0 次 rt_pending_cleanups 查询
+    prepare.mockClear()
+    await cronTick(emptyDeployment(), env, t0 + 60_000)
+    await cronTick(emptyDeployment(), env, t0 + CLEANUP_BACKOFF_MS - 60_000)
+    expect(kvList.mock.calls.length).toBe(listsAfterFail)
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes('rt_pending_cleanups'))).toHaveLength(0)
+
+    // 满 30 分钟且配额恢复：自动重试并清掉
+    failQuota = false
+    await cronTick(emptyDeployment(), env, t0 + CLEANUP_BACKOFF_MS)
+    expect(db.cleanups.has('first')).toBe(false)
+    expect(env.KV.store.has('p:first:a')).toBe(false)
+  })
+
+  it('连续 3 轮非配额失败无进展也会退避 30 分钟，resetCleanupBackoff 可重置', async () => {
+    const { env, db } = setup()
+    await addPendingCleanup(db, 'stuck', true, 1)
+    await env.KV.put('p:stuck:a', '1')
+    const del = env.KV.delete.bind(env.KV)
+    env.KV.delete = (async (key: string) => {
+      if (key.startsWith('p:stuck:')) throw new Error('transient failure')
+      return del(key)
+    }) as typeof env.KV.delete
+    const kvList = vi.spyOn(env.KV, 'list')
+
+    const t0 = syncMinute() + 60_000
+    await cronTick(emptyDeployment(), env, t0)
+    await cronTick(emptyDeployment(), env, t0 + 60_000)
+    await cronTick(emptyDeployment(), env, t0 + 120_000)
+    const listsAfterThree = kvList.mock.calls.length
+    expect(listsAfterThree).toBe(3)
+
+    // 第 4 次在退避期内被跳过
+    await cronTick(emptyDeployment(), env, t0 + 180_000)
+    expect(kvList.mock.calls.length).toBe(listsAfterThree)
+
+    // 重置后可立即再试
+    resetCleanupBackoff()
+    await cronTick(emptyDeployment(), env, t0 + 180_000)
+    expect(kvList.mock.calls.length).toBe(listsAfterThree + 1)
   })
 })
 

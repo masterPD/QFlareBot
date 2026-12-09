@@ -1,21 +1,21 @@
-import { handleAdmin } from './admin.js'
+import { authorizeAdminRequest, handleAdmin } from './admin.js'
 import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
-import { serveAsset } from './assets.js'
+import { serveAsset, type AssetBundle } from './assets.js'
 import { cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
-import { error, json } from './http.js'
+import { error, json, PayloadTooLargeError } from './http.js'
 import { ensureReady } from './lifecycle.js'
 import { createLogger, errorInfo } from './logger.js'
 import { PluginRegistry } from './registry.js'
-import { handlePluginRoute, PLUGIN_ROUTE_PREFIX } from './routes.js'
+import { handlePluginRoute, PLUGIN_ROUTE_PREFIX, pluginCorsPreflight } from './routes.js'
 import { RequestScope } from './scope.js'
 import { SnapshotConflict } from './store.js'
 import type { ResolvedOptions, RuntimeEnv, RuntimeOptions } from './types.js'
 import { handleWebhook } from './webhook.js'
 
-export const RUNTIME_VERSION = '0.8.4'
+export const RUNTIME_VERSION = '0.9.0'
 
 function resolveOptions(options: RuntimeOptions): ResolvedOptions {
   return {
@@ -45,6 +45,15 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
   const resolved = resolveOptions(options)
   const registry = new PluginRegistry(resolved.plugins)
   const logger = createLogger('runtime')
+  // 面板静态资源按需加载：只缓存已解析出的纯 AssetBundle 对象，不跨请求缓存未决 Promise
+  let loadedUi: AssetBundle | null = typeof resolved.ui === 'function' ? null : (resolved.ui ?? null)
+  const loadUi = async (): Promise<AssetBundle | null> => {
+    if (loadedUi) return loadedUi
+    if (typeof resolved.ui !== 'function') return null
+    const mod = await resolved.ui()
+    loadedUi = 'default' in mod ? mod.default : mod
+    return loadedUi
+  }
 
   return {
     async fetch(request, env, execCtx) {
@@ -79,24 +88,37 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
 
       try {
         if (!isWebhook && !isAdmin && !isPluginRoute) {
-          if (resolved.ui) {
-            const asset = serveAsset(resolved.ui, request, pathname)
-            if (asset) return asset
+          if (resolved.ui && (request.method === 'GET' || request.method === 'HEAD')) {
+            const ui = loadedUi ?? (await loadUi())
+            if (ui) {
+              const asset = serveAsset(ui, request, pathname)
+              if (asset) return asset
+            }
           }
           return error('Not Found', 404)
         }
 
-        if (!isWebhook && request.method === 'POST' && pathname === resolved.adminPath + '/login') {
-          return await handleAdminLogin(request, env)
+        // 不依赖快照与机器人凭证的廉价拒绝全部提前，避免预检、非法方法、未鉴权或超限请求白读 KV
+        if (isWebhook) {
+          if (request.method !== 'POST') return error('Method Not Allowed', 405)
+        } else if (isAdmin) {
+          if (request.method === 'POST' && pathname === resolved.adminPath + '/login') {
+            return await handleAdminLogin(request, env)
+          }
+          const rejected = await authorizeAdminRequest(request, env, resolved.adminPath)
+          if (rejected) return rejected
+        } else if (isPluginRoute && request.method === 'OPTIONS') {
+          return pluginCorsPreflight(url.searchParams.has('token'))
         }
 
         const scope = await RequestScope.create(env, execCtx, registry, resolved, logger, url.origin)
         if (isWebhook) return await handleWebhook(request, scope, resolved, logger)
         if (isAdmin) {
-          return await handleAdmin(request, scope, { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION })
+          return await handleAdmin(request, scope, { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION }, true)
         }
         return await handlePluginRoute(request, scope, registry, logger)
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) return error('请求体过大', 413)
         if (err instanceof SnapshotConflict) return json({ ok: false, error: err.message, revision: err.revision }, 409)
         logger.error('请求处理异常', { path: pathname, ...errorInfo(err) })
         return error('Internal Error', 500)
@@ -115,42 +137,57 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
       )
 
       // 构建账本的状态回填以前只在有人打开面板时发生——装完插件关掉页面，账本就永远停在
-      // 「构建中」，24h 后还会被卡死收敛误标成失败。这里自己收敛（内部有节流与 in-flight 判空，
-      // 没有进行中的构建时不产生任何网络请求）。安全模式下也要跑：它与插件无关。
+      // 「构建中」，24h 后还会被卡死收敛误标成失败。这里自己收敛（按计划时刻每 3 分钟查一次，
+      // 零 KV 读写；没有进行中的构建时不产生任何网络请求）。安全模式下也要跑：它与插件无关。
       const adminDeps = { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION }
-      execCtx.waitUntil(syncBuildLedgerOnSchedule({ env }, adminDeps))
+      execCtx.waitUntil(syncBuildLedgerOnSchedule({ env }, adminDeps, event.scheduledTime))
       // 卸载的后半段：插件真的不在这份部署里了才删标记、按需再清数据（见 processPendingCleanups）。
       // 同样与插件无关，安全模式下也要跑
-      execCtx.waitUntil(processPendingCleanups({ env }, adminDeps))
+      execCtx.waitUntil(processPendingCleanups({ env }, adminDeps, event.scheduledTime))
 
       const now = new Date(event.scheduledTime)
-      let scope: RequestScope | undefined
+      const matched = registry
+        .all()
+        .map((plugin) => ({
+          plugin,
+          jobs: plugin.manifest.cron.filter((j) => cronMatches(j.cron, now)),
+        }))
+        .filter((entry) => entry.jobs.length > 0)
+      if (!matched.length) return
 
-      for (const plugin of registry.all()) {
-        const { name } = plugin.manifest
-        const jobs = plugin.manifest.cron.filter((j) => cronMatches(j.cron, now))
-        if (!jobs.length) continue
+      const scope = await RequestScope.create(env, execCtx, registry, resolved, logger)
+      if (scope.snapshot.safeMode) return
 
-        scope ??= await RequestScope.create(env, execCtx, registry, resolved, logger)
-        if (scope.snapshot.safeMode) return
-        if (!isEnabled(scope.snapshot, name)) continue
+      const active = matched.filter(({ plugin }) => isEnabled(scope.snapshot, plugin.manifest.name))
+      if (!active.length) return
 
-        const def = await plugin.load()
-        if (!def) continue
-        await ensureReady(plugin, def, env, scope.contexts, logger)
-
-        for (const job of jobs) {
-          const impl = normalizedOf(def).cron.find((c) => c.name === job.name)
-          if (!impl) continue
+      // 独立插件的定时任务并发执行，避免单个慢插件占满 30s 墙钟时间而饿死其他插件
+      await Promise.allSettled(
+        active.map(async ({ plugin, jobs }) => {
+          const { name } = plugin.manifest
+          const def = await plugin.load()
+          if (!def) return
           try {
-            const ctx = await scope.contexts.prepare(plugin)
-            await impl.handler({ ctx, job: job.name, scheduledAt: event.scheduledTime })
-            logger.info('定时任务完成', { plugin: name, job: job.name })
+            await ensureReady(plugin, def, env, scope.contexts, logger)
           } catch (err) {
-            logger.error('定时任务失败', { plugin: name, job: job.name, ...errorInfo(err) })
+            logger.error('定时任务初始化失败', { plugin: name, ...errorInfo(err) })
+            return
           }
-        }
-      }
+
+          const crons = normalizedOf(def).cron
+          for (const job of jobs) {
+            const impl = crons.find((c) => c.name === job.name)
+            if (!impl) continue
+            try {
+              const ctx = await scope.contexts.prepare(plugin)
+              await impl.handler({ ctx, job: job.name, scheduledAt: event.scheduledTime })
+              logger.info('定时任务完成', { plugin: name, job: job.name })
+            } catch (err) {
+              logger.error('定时任务失败', { plugin: name, job: job.name, ...errorInfo(err) })
+            }
+          }
+        }),
+      )
     },
   }
 }

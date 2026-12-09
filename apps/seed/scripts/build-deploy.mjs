@@ -17,14 +17,16 @@
  *   node scripts/build-deploy.mjs prepare
  *   node scripts/build-deploy.mjs deploy
  */
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { CloudflareWorkersApi, computeIntegrity, createHttpFetcher, deploy, parseJsonc } from '@qqbot/projector'
 import {
   TransientBuildError,
@@ -36,30 +38,46 @@ import {
   describeTransientFailures,
   describeUnresolvedBindings,
   envFromRemoteConfig,
+  explainBuildError,
   healthFailures,
+  isPathWithin,
   isTransientBuildError,
   isTransientFetchError,
   isTransientHttpStatus,
+  isValidPluginName,
+  isValidPluginSubdir,
   manifestPolicy,
   originOf,
   planDeployFallback,
+  pluginCodeEnv,
   resolveScriptName,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { PLUGIN_WORK_DIR, buildPluginIsolated, installPluginDependencies } from './plugin-build.mjs'
+import { PLUGIN_WORK_DIR, installPluginDependencies } from './plugin-build.mjs'
 
-const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const execFileAsync = promisify(execFile)
+const scriptDir = path.dirname(fileURLToPath(import.meta.url))
+const appDir = path.resolve(scriptDir, '..')
+const BUILD_PLUGIN_SCRIPT = path.join(scriptDir, 'build-plugin.mjs')
 /** git 插件的源码解包在机器人仓库外面：只解析得到插件自己声明的依赖（见 plugin-build.mjs） */
 const BUILD_PLUGINS_DIR = PLUGIN_WORK_DIR
 const RESOLVED_MANIFEST = path.join(appDir, 'manifest.resolved.json')
 /** Workers Builds 注入的本次构建 id：拉清单与回报失败时带上，Worker 据此精确对上账本里那条构建记录 */
 const BUILD_UUID = process.env.WORKERS_CI_BUILD_UUID?.trim() || null
 
-const GIT_SOURCE = /^git:([^/\s]+)\/([^#\s@]+)@([0-9a-f]{7,40})(?:#([^#\s]+))?$/
+const GIT_SOURCE = /^git:([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)@([0-9a-f]{7,40})(?:#([^#\s]+))?$/
 
+/** 管理接口与 Cloudflare API 单次请求的时限，避免网络挂起拖垮构建 */
+const FETCH_TIMEOUT_MS = 20_000
+/** 回报构建失败的时限：附带动作，不要拖慢失败退出 */
+const REPORT_TIMEOUT_MS = 10_000
 /** 下载一个插件源码 tarball 的时限（含把响应体写完）与总尝试次数：codeload 偶尔 5xx 或卡住不动 */
 const DOWNLOAD_TIMEOUT_MS = 60_000
 const DOWNLOAD_ATTEMPTS = 3
+/** 单个插件子进程打包与抽清单的上限 */
+const BUILD_TIMEOUT_MS = 3 * 60 * 1000
+/** git: 插件并发构建上限（下载、解包、打包并发执行，保留确定性输出顺序） */
+const PLUGIN_BUILD_CONCURRENCY = 3
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -97,8 +115,11 @@ async function fetchRemoteManifest() {
     const headers = process.env.MANIFEST_TOKEN ? { authorization: `Bearer ${process.env.MANIFEST_TOKEN}` } : {}
     // 老版本 Worker 不认识这个头，忽略即可；新版本据此返回「触发这次构建的那条记录」而不是去猜
     if (BUILD_UUID) headers['x-build-uuid'] = BUILD_UUID
-    const res = await fetch(url, { headers })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error(`HTTP ${res.status}`)
+    }
     const data = await res.json()
     if (!Array.isArray(data.plugins)) throw new Error('响应缺少 plugins 数组')
     console.log(`已从构建清单接口取得 ${data.plugins.length} 个插件（hash ${String(data.hash).slice(0, 12)}…）`)
@@ -135,8 +156,9 @@ async function reportFailure(payload) {
       method: 'POST',
       headers,
       body: JSON.stringify({ ...(BUILD_UUID ? { buildUuid: BUILD_UUID } : {}), ...payload }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
     })
+    await res.body?.cancel().catch(() => {})
     if (res.ok) return true
     console.warn(`回报失败原因未成功（HTTP ${res.status}）——线上可能还是不认识这个端点的旧版本，不影响本次结果`)
   } catch (err) {
@@ -152,8 +174,11 @@ async function fetchRemoteConfig() {
   try {
     const configUrl = url.replace(/\/build-manifest(\?.*)?$/, '/build-config$1')
     const headers = process.env.MANIFEST_TOKEN ? { authorization: `Bearer ${process.env.MANIFEST_TOKEN}` } : {}
-    const res = await fetch(configUrl, { headers })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const res = await fetch(configUrl, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error(`HTTP ${res.status}`)
+    }
     const data = await res.json()
     if (!data.bindings || typeof data.bindings !== 'object') throw new Error('响应缺少 bindings 对象')
     console.log('已从构建配置接口取得基础设施绑定标识：', data.bindings)
@@ -186,33 +211,50 @@ async function downloadToFile(url, file, label) {
       lastError = err.name === 'TimeoutError' ? `${DOWNLOAD_TIMEOUT_MS / 1000} 秒内没下载完` : (err.cause?.message ?? err.message)
     }
     if (attempt < DOWNLOAD_ATTEMPTS) {
-      process.stdout.write(` 下载出错（${lastError}），${attempt * 3} 秒后重试…`)
+      console.warn(`下载 ${label} 出错（${lastError}），${attempt * 3} 秒后重试…`)
       await sleep(attempt * 3000)
     }
   }
   throw new TransientBuildError(`下载 ${label} 源码失败（已试 ${DOWNLOAD_ATTEMPTS} 次）：${lastError}`)
 }
 
-/** 下载 git:<owner>/<repo>@<sha> 的源码 tarball 并解包，返回插件目录 */
+/** 下载 git:<owner>/<repo>@<sha> 的源码 tarball 并解包，返回插件真实目录与解包根目录 */
 async function extractGitSource(name, source) {
+  if (!isValidPluginName(name)) throw new Error(`非法的插件名：${name}`)
   const match = GIT_SOURCE.exec(source)
   if (!match) throw new Error(`无法解析 git 源码来源：${source}`)
   const [, owner, repo, sha, subdir] = match
+  if (repo === '.' || repo === '..') throw new Error(`无法解析 git 源码来源：${source}`)
+  if (!isValidPluginSubdir(subdir)) throw new Error(`非法的子目录：${subdir}`)
+
   const dest = path.join(BUILD_PLUGINS_DIR, `${name}-${sha}`)
   await rm(dest, { recursive: true, force: true })
   await mkdir(dest, { recursive: true })
 
-  const tgz = path.join(os.tmpdir(), `qqbot-src-${name}-${sha}.tar.gz`)
-  await downloadToFile(`https://codeload.github.com/${owner}/${repo}/tar.gz/${sha}`, tgz, `${owner}/${repo}@${sha}`)
-  execFileSync('tar', ['xzf', tgz, '-C', dest])
-  await rm(tgz, { force: true })
+  const tgz = path.join(os.tmpdir(), `qqbot-src-${name}-${sha}-${randomUUID()}.tar.gz`)
+  try {
+    await downloadToFile(`https://codeload.github.com/${owner}/${repo}/tar.gz/${sha}`, tgz, `${owner}/${repo}@${sha}`)
+    await execFileAsync('tar', ['xzf', tgz, '-C', dest])
+  } finally {
+    await rm(tgz, { force: true })
+  }
 
   const entries = await readdir(dest, { withFileTypes: true })
   const top = entries.filter((e) => e.isDirectory())
   if (top.length !== 1) throw new Error(`${owner}/${repo}@${sha} 的 tarball 结构异常：期望单个顶层目录`)
-  const pluginDir = subdir ? path.join(dest, top[0].name, subdir) : path.join(dest, top[0].name)
-  if (!path.resolve(pluginDir).startsWith(path.resolve(dest))) throw new Error(`非法的子目录：${subdir}`)
-  return pluginDir
+  const destReal = await realpath(dest)
+  const topDir = path.join(dest, top[0].name)
+  const topReal = await realpath(topDir)
+  const pluginDir = subdir ? path.join(topDir, subdir) : topDir
+  let pluginReal
+  try {
+    pluginReal = await realpath(pluginDir)
+  } catch (err) {
+    if (subdir && err?.code === 'ENOENT') throw new Error(`子目录不存在：${subdir}`)
+    throw err
+  }
+  if (!isPathWithin(topReal, pluginReal)) throw new Error(`非法的子目录：${subdir}`)
+  return { pluginDir: pluginReal, extractRoot: destReal }
 }
 
 /** 仓库里提交的声明清单：根目录的 manifest.json 优先，dist/manifest.json 兜底（旧布局） */
@@ -232,16 +274,54 @@ function formatSize(bytes) {
 }
 
 /**
+ * 在异步子进程里打包并抽清单（与 plugin-build.mjs 的隔离策略一致），不阻塞事件循环以便并发构建多个 git: 插件。
+ */
+async function buildPluginIsolatedAsync(pluginDir) {
+  const resultFile = path.join(os.tmpdir(), `qqbot-build-result-${process.pid}-${randomUUID()}.json`)
+  // 抽清单会执行插件代码：给它一个一次性的 HOME，碰不到留给之后构建的 npm 缓存与 pnpm store（见 pluginCodeEnv）
+  const home = await mkdtemp(path.join(os.tmpdir(), 'qqbot-plugin-home-'))
+  try {
+    let stdout = ''
+    let stderr = ''
+    try {
+      ;({ stdout, stderr } = await execFileAsync(process.execPath, [BUILD_PLUGIN_SCRIPT, pluginDir, resultFile], {
+        env: pluginCodeEnv(home),
+        timeout: BUILD_TIMEOUT_MS,
+        maxBuffer: 10 * 1024 * 1024,
+      }))
+    } catch (err) {
+      stdout = typeof err?.stdout === 'string' ? err.stdout : ''
+      stderr = typeof err?.stderr === 'string' ? err.stderr : ''
+      // 失败的原因在结果文件里；连结果文件都没有，才是子进程自己崩了或超时
+    }
+    if (stdout) process.stdout.write(stdout)
+    if (stderr) process.stderr.write(stderr)
+    let result
+    try {
+      result = JSON.parse(await readFile(resultFile, 'utf8'))
+    } catch {
+      throw new Error('构建插件的子进程没有产出结果（崩溃或超时），详见上方构建日志')
+    }
+    if (result.error) throw new Error(explainBuildError(result.error))
+    return result
+  } finally {
+    await rm(resultFile, { force: true })
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+/**
  * 构建 git: 来源的插件：装依赖（有才装）→ 子进程里打包并抽清单 → 与声明清单比对。
  * 返回替换后的清单条目，以及体积与依赖（打进构建日志）。
  */
 async function buildGitPlugin(entry) {
-  const pluginDir = await extractGitSource(entry.name, entry.source)
+  if (!isValidPluginName(entry.name)) throw new Error(`非法的插件名：${entry.name}`)
+  const { pluginDir, extractRoot } = await extractGitSource(entry.name, entry.source)
   // 声明清单必须在打包**之前**读：打包会往 dist/ 写新抽出的 manifest.json，
   // 先打包再读的话，只提交了 dist/manifest.json 的旧布局就成了自己跟自己比，永远一致
   const declared = await readDeclaredManifest(pluginDir)
-  const packages = await installPluginDependencies(pluginDir)
-  const { manifest, outFile, size } = await buildPluginIsolated(pluginDir)
+  const packages = await installPluginDependencies(pluginDir, { extractRoot })
+  const { manifest, outFile, size } = await buildPluginIsolatedAsync(pluginDir)
 
   if (manifest.name !== entry.name) {
     throw new Error(`${entry.name} 的源码声明 name 为 ${manifest.name}——插件源与安装记录不一致，请卸载后重装`)
@@ -249,7 +329,7 @@ async function buildGitPlugin(entry) {
   // 声明清单是作者当时的 SDK 生成的，抽取用的是机器人仓库的 SDK：框架后加的带默认值字段不算不一致（见 compareDeclaredManifest）
   if (declared) {
     const diff = compareDeclaredManifest(declared, manifest)
-    for (const w of diff.warnings) console.warn(`\n  ⚠️ ${entry.name}：${w}`)
+    for (const w of diff.warnings) console.warn(`  ⚠️ ${entry.name}：${w}`)
     if (!diff.ok) {
       throw new Error(
         `${entry.name} 的声明清单与源码不一致（字段：${diff.fields.join('、')}）——请重新运行 qqbot-plugin build 并提交新的 manifest.json`,
@@ -320,31 +400,46 @@ async function prepare() {
 
   // 上一次构建留下的解包目录（本地反复跑时会攒下来；构建机每次都是新容器）
   await rm(BUILD_PLUGINS_DIR, { recursive: true, force: true })
+  const results = new Array(merged.length)
+  let nextIndex = 0
+  const workerCount = Math.min(PLUGIN_BUILD_CONCURRENCY, merged.length)
+
+  async function buildWorker() {
+    for (;;) {
+      const index = nextIndex++
+      if (index >= merged.length) return
+      const entry = merged[index]
+      // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
+      const origin = originOf(entry, overrides)
+      if (!entry.source?.startsWith('git:')) {
+        results[index] = { kind: 'ok', plugin: { ...entry, origin } }
+        continue
+      }
+      console.log(`构建插件 ${entry.name}（${entry.source}）…`)
+      try {
+        const built = await buildGitPlugin(entry)
+        const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
+        console.log(`构建插件 ${entry.name} 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
+        results[index] = { kind: 'ok', plugin: { ...built.entry, origin } }
+      } catch (err) {
+        // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
+        console.error(`构建插件 ${entry.name} 失败：${err.message}`)
+        const record = { name: entry.name, source: entry.source, error: err.message }
+        results[index] = { kind: isTransientBuildError(err) ? 'transient' : 'failure', record }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => buildWorker()))
+
   const plugins = []
   const failures = []
   /** 构建环境的网络问题（重试过了仍不行）：与插件无关，不进 failures，见 TransientBuildError */
   const transient = []
-  for (const entry of merged) {
-    // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
-    const origin = originOf(entry, overrides)
-    if (entry.source?.startsWith('git:')) {
-      process.stdout.write(`构建插件 ${entry.name}（${entry.source}）…`)
-      try {
-        const built = await buildGitPlugin(entry)
-        const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
-        console.log(` 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
-        plugins.push({ ...built.entry, origin })
-      } catch (err) {
-        // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
-        console.log(' 失败')
-        console.error(`  ${err.message}`)
-        const record = { name: entry.name, source: entry.source, error: err.message }
-        if (isTransientBuildError(err)) transient.push(record)
-        else failures.push(record)
-      }
-    } else {
-      plugins.push({ ...entry, origin })
-    }
+  for (const item of results) {
+    if (item.kind === 'ok') plugins.push(item.plugin)
+    else if (item.kind === 'transient') transient.push(item.record)
+    else failures.push(item.record)
   }
   // 有插件构建失败就不部署：线上保持上一次成功的版本。失败的条目留在 D1 里，由人在面板上卸载或撤销。
   // 网络问题报成这次构建的整体错误（build-report 的 error），不记到插件条目上——免得面板建议卸载一个没问题的插件
@@ -470,12 +565,17 @@ async function deployPhase() {
     try {
       const res = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=10', {
         headers: { authorization: `Bearer ${CLOUDFLARE_API_TOKEN}` },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       })
-      const data = await res.json()
-      const accounts = data?.result ?? []
-      if (accounts.length === 1) {
-        accountId = accounts[0].id
-        console.log(`已自动推导单账户 ID：${accountId}`)
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+      } else {
+        const data = await res.json()
+        const accounts = data?.result ?? []
+        if (accounts.length === 1) {
+          accountId = accounts[0].id
+          console.log(`已自动推导单账户 ID：${accountId}`)
+        }
       }
     } catch {}
   }

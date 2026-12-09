@@ -4,8 +4,9 @@
  * 除了拉清单、读 D1 里已装的条目，其余都是纯函数；卸载提示与面板列表也用这里的「已知插件的清单」。
  */
 import { doExportName } from '@qqbot/projector'
-import { commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
+import { CORE_COMMANDS_SERVICE, CORE_TOOLS_SERVICE, commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
 import { requireDb } from './adminDb.js'
+import { PayloadTooLargeError, readTextWithLimit } from './http.js'
 import {
   listManifestPluginRecords,
   parseGitSource,
@@ -19,10 +20,16 @@ import {
 import { knownPluginNames } from './purge.js'
 import type { PluginRegistry } from './registry.js'
 import { optionalDepends, requiredDepends } from './services.js'
-import { CORE_TOOLS_SERVICE } from '@qqbot/sdk'
 import { prefixesCollide, tablePrefix } from './sqlScope.js'
 import type { RequestScope } from './scope.js'
 import type { AdminDeps } from './admin.js'
+
+/** 框架内置提供的保留服务，安装依赖检查不要求插件提供 */
+const CORE_SERVICES = new Set<string>([CORE_TOOLS_SERVICE, CORE_COMMANDS_SERVICE])
+
+/** 拉取 GitHub 文件（manifest.json / package.json / commits.atom）的超时与正文上限 */
+export const GITHUB_FETCH_TIMEOUT_MS = 15_000
+export const GITHUB_BODY_MAX_BYTES = 2 * 1024 * 1024
 
 /**
  * 拉声明清单的结果。失败分两种：400 是来源本身的问题（不存在、不是合法清单），
@@ -36,15 +43,30 @@ export async function fetchDeclaredManifest(git: GitSource, fetchImpl: typeof fe
   for (const url of urls) {
     let res: Response
     try {
-      res = await fetchImpl(url, { redirect: 'follow' })
+      res = await fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) })
     } catch (err) {
       return { ok: false, status: 502, error: `拉取声明清单失败：${err instanceof Error ? err.message : String(err)}` }
     }
-    if (res.status === 404) continue
-    if (!res.ok) return { ok: false, status: res.status >= 500 ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {})
+      continue
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return { ok: false, status: res.status >= 500 ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
+    }
+    let text: string
+    try {
+      text = await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return { ok: false, status: 400, error: `声明清单超过大小上限（2 MiB）：${url}` }
+      }
+      return { ok: false, status: 502, error: `读取声明清单失败：${err instanceof Error ? err.message : String(err)}` }
+    }
     let manifest: Manifest
     try {
-      manifest = JSON.parse(await res.text()) as Manifest
+      manifest = JSON.parse(text) as Manifest
     } catch {
       return { ok: false, status: 400, error: `声明清单不是合法 JSON：${url}` }
     }
@@ -241,7 +263,7 @@ export function blockingProblem(inspected: Inspected, deps: AdminDeps): (Failure
   // 可选依赖不拦：没有提供者也照常能装，缺什么在 installWarnings 里提一句
   const services = providedElsewhere(declared.name, known)
   const missingDeps = requiredDepends(declared).filter(
-    (d) => d !== CORE_TOOLS_SERVICE && !allNames.has(d) && !deps.registry.providerOf(d) && !services.has(d),
+    (d) => !CORE_SERVICES.has(d) && !allNames.has(d) && !deps.registry.providerOf(d) && !services.has(d),
   )
   if (missingDeps.length > 0) {
     return {
@@ -313,7 +335,7 @@ export function installWarnings(inspected: Inspected, registry: PluginRegistry):
 
   // 可选依赖没人提供：照样能装，只是那部分功能用不了
   const provided = providedElsewhere(name, known)
-  const absent = optionalDepends(declared).filter((d) => d !== CORE_TOOLS_SERVICE && !known.has(d) && !provided.has(d) && !registry.providerOf(d))
+  const absent = optionalDepends(declared).filter((d) => !CORE_SERVICES.has(d) && !known.has(d) && !provided.has(d) && !registry.providerOf(d))
   if (absent.length > 0) warnings.push(`可选依赖 ${absent.join('、')} 目前没有插件提供，相关功能暂时用不了，装上提供者后自动可用`)
 
   warnings.push(...tablePrefixWarnings(name, inspected.knownNames, new Set([...records.map((r) => r.name), ...registry.all().map((p) => p.manifest.name)])))
@@ -369,9 +391,15 @@ export async function inspectDependencies(git: GitSource, fetchImpl: typeof fetc
   const info: DependencyInfo = { packages: {}, lockfile: null, framework: [] }
   let deps: unknown
   try {
-    const res = await fetchImpl(rawPluginFileUrl(git, 'package.json'), { redirect: 'follow' })
-    if (!res.ok) return info
-    deps = (JSON.parse(await res.text()) as { dependencies?: unknown }).dependencies
+    const res = await fetchImpl(rawPluginFileUrl(git, 'package.json'), {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return info
+    }
+    deps = (JSON.parse(await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)) as { dependencies?: unknown }).dependencies
   } catch {
     return info
   }
@@ -387,8 +415,12 @@ export async function inspectDependencies(git: GitSource, fetchImpl: typeof fetc
   info.lockfile = false
   for (const file of ['package-lock.json', 'pnpm-lock.yaml', 'npm-shrinkwrap.json']) {
     try {
-      const res = await fetchImpl(rawPluginFileUrl(git, file), { headers: { range: 'bytes=0-0' }, redirect: 'follow' })
-      await res.body?.cancel()
+      const res = await fetchImpl(rawPluginFileUrl(git, file), {
+        headers: { range: 'bytes=0-0' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+      })
+      await res.body?.cancel().catch(() => {})
       if (res.ok) {
         info.lockfile = true
         break

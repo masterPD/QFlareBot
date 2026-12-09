@@ -1,6 +1,8 @@
 import type { EventName } from './events.js'
 import type { Interaction, InteractionCode, OutgoingMessage, Scene, Session } from './session.js'
 import type { Awaitable, PluginContext } from './context.js'
+import type { DurableContext, PLUGIN_DURABLE_BASE } from './durable.js'
+import type { PluginDurableObject } from './durableBase.js'
 import type { PluginTool } from './tools.js'
 
 /**
@@ -16,11 +18,12 @@ import type { PluginTool } from './tools.js'
  *
  * - 5：声明式 `tools`、框架保留服务 `core.tools`（可选接入的消费者仍可声明较低最低版本）
  * - 6：`ctx.email`（绑定缺失时是 undefined，能在缺少邮件时继续运行的插件可声明较低版本）
+ * - 7：框架保留服务 `core.commands`（只读命令目录，按当前会话的启用状态、群范围、场景与权限过滤）；`ctx.ai`（Workers AI 绑定，绑定缺失时为 undefined，能在缺少 AI 绑定时继续运行的插件可声明较低版本）
  *
  * SDK 导出的函数也算：构建插件时 `@qqbot/sdk` 一律解析成**机器人仓库里**那一份（见 apps/seed/scripts/build-plugin.mjs），
  * 老机器人上没有这个导出，构建就失败。命令上的 `panelOnlyAdmin` 这类纯数据字段不算：老 SDK 抽清单时原样带过去、老面板忽略它
  */
-export const API_VERSION = 6 as const
+export const API_VERSION = 7 as const
 
 /** 声明式权限：同 isolate 下不是强制隔离，用于安装时知情同意与审核 */
 export type Permission = 'net' | 'proactive' | 'kv' | 'db' | 'durable' | 'admin' | 'group_manage' | 'recall'
@@ -263,7 +266,12 @@ export interface PluginDefinition<C = unknown> {
   /** 向所有工具消费者公开的能力；由框架汇总，不需要依赖某个 Agent 插件。要求 apiVersion 5。 */
   tools?: Record<string, PluginTool<C>>
   /** 自带的 Durable Object 类；投影时加前缀重导出并注册 */
-  durableObjects?: Record<string, unknown>
+  durableObjects?: Record<
+    string,
+    (new (state: DurableObjectState, env: DurableContext) => PluginDurableObject) & {
+      readonly [PLUGIN_DURABLE_BASE]: true
+    }
+  >
 }
 
 /** 处理器参数是逆变的，收集不同 Config 的插件时用这个类型 */

@@ -1,7 +1,7 @@
 {
   "name": "qflarebot",
   "private": true,
-  "version": "0.8.4",
+  "version": "0.9.0",
   "description": "运行在 Cloudflare Workers 上的 QQ 官方机器人插件框架",
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -24,10 +24,5 @@
     "typescript": "^5.9.0",
     "vitest": "^3.2.0",
     "wrangler": "^4.86.0"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
   }
 }

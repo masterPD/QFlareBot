@@ -140,6 +140,32 @@ describe('Webhook 事件去重键', () => {
     expect([...env.DB.ring.values()].sort()).toEqual(existingIds)
   })
 
+  it('非字符串/数字的异常 ID 也按原始正文去重，不把不同事件拼成同一个键', async () => {
+    const groups: string[] = []
+    const watcher = definePlugin({
+      name: 'watcher',
+      version: '1.0.0',
+      events: [{
+        event: 'qq.group.robot_added',
+        handler({ session }) {
+          groups.push(session.targetId)
+        },
+      }],
+    })
+    const runtime = createRuntime({ plugins: [watcher] })
+    const env = createEnv()
+    const first = { op: 0, t: 'GROUP_ADD_ROBOT', id: 0 as unknown as string, d: { id: { nested: 1 }, group_openid: '群甲' } }
+    const second = { op: 0, t: 'GROUP_ADD_ROBOT', id: 0 as unknown as string, d: { id: { nested: 2 }, group_openid: '群乙' } }
+
+    for (const payload of [first, second, first]) {
+      const ctx = createExecutionContext()
+      await runtime.fetch!(await signedRequest(`${BASE}/webhook`, payload), env, ctx)
+      await ctx.flush()
+    }
+    expect(groups).toEqual(['群甲', '群乙'])
+    expect([...env.DB.ring.values()].every((key) => key.startsWith('body-sha256:'))).toBe(true)
+  })
+
   it('缺少 ID 时先回 ACK，摘要算好后才登记', async () => {
     let release!: (digest: ArrayBuffer) => void
     const digest = new Promise<ArrayBuffer>((resolve) => { release = resolve })
@@ -210,5 +236,55 @@ describe('事件处理 30 秒上限', () => {
     expect(vi.getTimerCount()).toBe(0)
     await vi.advanceTimersByTimeAsync(30_000)
     expect(warnings(warn)).toEqual([])
+  })
+})
+
+describe('Webhook 请求体大小上限与方法校验', () => {
+  it('content-length 超出 1 MiB 直接返回 413', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const res = await runtime.fetch!(
+      new Request(`${BASE}/webhook`, {
+        method: 'POST',
+        headers: { 'content-length': String(2 * 1024 * 1024), 'content-type': 'application/json' },
+        body: '{}',
+      }),
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(res.status).toBe(413)
+  })
+
+  it('无 content-length 的流式超限请求体中途取消并返回 413', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    let cancelled = false
+    let pulls = 0
+    const chunk = new Uint8Array(256 * 1024)
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++
+        if (pulls > 20) controller.close()
+        else controller.enqueue(chunk)
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const req = new Request(`${BASE}/webhook`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: stream,
+      // @ts-expect-error Node undici requires duplex for ReadableStream request body
+      duplex: 'half',
+    })
+    const res = await runtime.fetch!(req, createEnv(), createExecutionContext())
+    expect(res.status).toBe(413)
+    expect(cancelled).toBe(true)
+    expect(pulls).toBeLessThan(10)
+  })
+
+  it('非 POST 请求返回 405', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const res = await runtime.fetch!(new Request(`${BASE}/webhook`, { method: 'GET' }), createEnv(), createExecutionContext())
+    expect(res.status).toBe(405)
   })
 })

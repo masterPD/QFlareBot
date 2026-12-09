@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBindTask, pollBindResult } from './bind.js'
 import { QQBotClient } from './client.js'
-import type { TokenProvider } from './token.js'
+import { requestJson } from './request.js'
+import { createTokenProvider, type TokenCache, type TokenProvider } from './token.js'
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(data), { status, headers })
 const tokens = (): TokenProvider => ({ get: async () => 'token', invalidate: async () => {} })
@@ -18,18 +19,79 @@ afterEach(() => vi.useRealTimers())
 describe('有限重试与错误保留', () => {
   it('401 刷新 token 后重放同一请求，持续 401 只刷新一次', async () => {
     let token = 'old'
-    const provider = { get: async () => token, invalidate: vi.fn(async () => { token = 'new' }) }
+    const get = vi.fn<TokenProvider['get']>(async (options) => {
+      if (options?.force) token = 'new'
+      return token
+    })
+    const invalidate = vi.fn(async () => {})
+    const provider: TokenProvider = { get, invalidate }
     const fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ code: 11243 }, 401)).mockResolvedValueOnce(json({ id: 'sent' }))
     expect((await client(fetch, provider).sendMessage(target, 'hi', passive)).ok).toBe(true)
-    expect(provider.invalidate).toHaveBeenCalledTimes(1)
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(get.mock.calls[0]?.[0]).toMatchObject({ signal: expect.any(AbortSignal), deadline: expect.any(Number) })
+    expect(get.mock.calls[1]?.[0]).toMatchObject({
+      force: true,
+      failedToken: 'old',
+      signal: expect.any(AbortSignal),
+      deadline: expect.any(Number),
+    })
     expect(fetch.mock.calls.map(([, init]) => (init!.headers as Record<string, string>).authorization)).toEqual(['QQBot old', 'QQBot new'])
     expect(body(fetch, 1)).toEqual(body(fetch, 0))
 
     fetch.mockReset().mockImplementation(async () => json({ code: 11243 }, 401))
-    provider.invalidate.mockClear()
+    get.mockClear()
+    invalidate.mockClear()
     expect((await client(fetch, provider).sendMessage(target, 'hi', passive)).ok).toBe(false)
     expect(fetch).toHaveBeenCalledTimes(2)
-    expect(provider.invalidate).toHaveBeenCalledTimes(1)
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(get.mock.calls.filter(([opts]) => opts?.force)).toHaveLength(1)
+  })
+
+  it('401 走真实 TokenProvider 时最多写 1 次缓存（无空墓碑），已轮换时直接复用不写缓存', async () => {
+    const writes: Array<{ token: string; expiresAt: number }> = []
+    let stored = { token: 'old', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+    const cache: TokenCache = {
+      get: async () => stored,
+      set: async (v) => {
+        writes.push(v)
+        stored = v
+      },
+    }
+    const fetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/app/getAppAccessToken')) {
+        return json({ access_token: 'fresh', expires_in: 7200 })
+      }
+      const auth = (init?.headers as Record<string, string>).authorization
+      return auth === 'QQBot fresh' ? json({ id: 'sent' }) : json({ code: 11243 }, 401)
+    })
+    const api = new QQBotClient({ appId: 'bot', secret: 'secret', fetchImpl: fetch, tokenCache: cache })
+    expect((await api.sendMessage(target, 'hi', passive)).ok).toBe(true)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.token).toBe('fresh')
+
+    // 若在 401 发生时缓存已被并发请求轮换为更新的 token，直接复用且不发换 token 请求也不写缓存
+    writes.length = 0
+    stored = { token: 'stale', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+    const fetch2 = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/app/getAppAccessToken')) return json({ access_token: 'unexpected', expires_in: 7200 })
+      const auth = (init?.headers as Record<string, string>).authorization
+      if (auth === 'QQBot stale') {
+        stored = { token: 'rotated', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+        return json({ code: 11243 }, 401)
+      }
+      return json({ id: 'sent-2' })
+    })
+    const api2 = new QQBotClient({ appId: 'bot', secret: 'secret', fetchImpl: fetch2, tokenCache: cache })
+    expect((await api2.sendMessage(target, 'hi', passive)).ok).toBe(true)
+    expect(writes).toHaveLength(0)
+    expect(fetch2.mock.calls.filter(([u]) => String(u).endsWith('/app/getAppAccessToken'))).toHaveLength(0)
+    expect(fetch2.mock.calls.map(([, init]) => (init!.headers as Record<string, string>).authorization)).toEqual([
+      'QQBot stale',
+      'QQBot rotated',
+    ])
   })
 
   it('被动回复临时失败重试一次，msg_id/event_id 和序号保持不变', async () => {
@@ -122,6 +184,31 @@ describe('请求期限', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
+  it('底层换 token 卡住时，单次尝试的 signal 超时会联动中止 token 请求', async () => {
+    vi.useFakeTimers()
+    let tokenSignal: AbortSignal | undefined
+    const fetch = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/app/getAppAccessToken')) {
+        tokenSignal = init?.signal ?? undefined
+        return new Promise<Response>((_, reject) =>
+          tokenSignal!.addEventListener('abort', () => reject(tokenSignal!.reason), { once: true }),
+        )
+      }
+      return json({ id: 'sent' })
+    })
+    const api = new QQBotClient({
+      appId: 'bot',
+      secret: 'secret',
+      fetchImpl: fetch,
+      tokenProvider: createTokenProvider({ appId: 'bot', secret: 'secret', fetchImpl: fetch }),
+    })
+    const result = api.sendMessage(target, 'hi')
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(await result).toMatchObject({ ok: false, error: 'QQ API 请求超时' })
+    expect(tokenSignal?.aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('响应 body 未读完也受超时限制', async () => {
     vi.useFakeTimers()
     const fetch = vi.fn<typeof fetch>(async (_url, init) => new Response(new ReadableStream({
@@ -144,6 +231,50 @@ describe('请求期限', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     expect(await result).toMatchObject({ ok: false, error: 'QQ API 请求超时' })
     expect(fetch).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('requestJson 将当次尝试的 signal 与 deadline 传给 init，并在调用方取消时立即中止且不重试', async () => {
+    vi.useFakeTimers()
+    let attemptCtx: { signal: AbortSignal; deadline: number } | undefined
+    const fetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
+    }))
+    const ac = new AbortController()
+    const deadline = Date.now() + 5_000
+    const pending = requestJson(
+      fetch,
+      'https://example.test/ping',
+      async (_refresh, ctx) => {
+        attemptCtx = ctx
+        return { method: 'GET' }
+      },
+      { retry: true, deadline, signal: ac.signal },
+    )
+    const caught = pending.catch((err: unknown) => err)
+    await Promise.resolve()
+    expect(attemptCtx?.deadline).toBe(deadline)
+    expect(attemptCtx?.signal.aborted).toBe(false)
+
+    const reason = new Error('aborted by caller')
+    ac.abort(reason)
+    expect(await caught).toBe(reason)
+    expect(attemptCtx?.signal.aborted).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('requestJson 在重试等待期间收到调用方取消，立即结束且不残留定时器', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(json({}, 503))
+    const ac = new AbortController()
+    const pending = requestJson(fetch, 'https://example.test/ping', { method: 'GET' }, { retry: true, signal: ac.signal })
+    const caught = pending.catch((err: unknown) => err)
+    await vi.advanceTimersByTimeAsync(50)
+    const reason = new Error('cancel backoff')
+    ac.abort(reason)
+    expect(await caught).toBe(reason)
+    expect(fetch).toHaveBeenCalledTimes(1)
     expect(vi.getTimerCount()).toBe(0)
   })
 })

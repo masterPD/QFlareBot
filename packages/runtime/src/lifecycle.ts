@@ -1,15 +1,16 @@
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
-import type { ContextFactory } from './context.js'
+import type { ContextFactory, PrepareOptions } from './context.js'
 import { errorInfo } from './logger.js'
 import type { RegisteredPlugin } from './registry.js'
 import { Keys } from './store.js'
 import type { RuntimeEnv } from './types.js'
 
 /**
- * isolate 内每个插件的就绪过程，按插件名存一个 Promise，并发请求都 await 同一个。
- * 以前是「开始跑就记下」：onBoot 还没跑完，并发进来的请求就已经进了处理器；onInstall 也会被并发请求各跑一遍
+ * isolate 内已完成生命周期钩子的插件名集合。
+ * 只在 runHooks 完成后写入，不跨请求共享未决 I/O Promise（workerd 禁止跨 IoContext await 别的请求的 KV/D1 Promise）；
+ * 冷启动瞬间的并发请求各自在自己的 IoContext 里跑完幂等的 onInstall 与 onBoot 再进处理器，之后都直接命中 ready。
  */
-const ready = new Map<string, Promise<void>>()
+const ready = new Set<string>()
 const failed = new Map<string, string>()
 
 /**
@@ -29,29 +30,36 @@ const failed = new Map<string, string>()
  * 所以重跑是安全的（本意就是「幂等」这两个字）。老部署的标记值是旧格式（可能是空串或
  * 任意字符串），与版本号对不上，因此会在下次冷启动时补跑一次——这正是我们想要的。
  */
-export function ensureReady(
+export async function ensureReady(
   plugin: RegisteredPlugin,
   def: PluginDefinition<unknown>,
   env: RuntimeEnv,
   contexts: ContextFactory,
   logger: Logger,
-  strict = false,
+  strictOrOptions: boolean | PrepareOptions = false,
 ): Promise<void> {
+  const strict =
+    typeof strictOrOptions === 'boolean' ? strictOrOptions : (strictOrOptions.strict ?? false)
+  const prepareOptions: PrepareOptions | undefined =
+    typeof strictOrOptions === 'boolean'
+      ? strict
+        ? { strict: true }
+        : undefined
+      : strictOrOptions
   const { name } = plugin.manifest
-  let task = ready.get(name)
-  if (!task) {
-    task = runHooks(plugin, def, env, contexts, logger).catch((err: unknown) => {
-      ready.delete(name)
-      throw err
-    })
-    ready.set(name, task)
+  if (!ready.has(name) && !failed.has(name)) {
+    const error = await runHooks(plugin, def, env, contexts, logger, prepareOptions)
+    if (!error) {
+      failed.delete(name)
+      ready.add(name)
+    } else if (!ready.has(name)) {
+      failed.set(name, error)
+    }
   }
-  return strict
-    ? task.then(() => {
-        const error = failed.get(name)
-        if (error) throw new Error(error)
-      })
-    : task
+  if (strict) {
+    const error = failed.get(name)
+    if (error) throw new Error(error)
+  }
 }
 
 async function runHooks(
@@ -60,9 +68,10 @@ async function runHooks(
   env: RuntimeEnv,
   contexts: ContextFactory,
   logger: Logger,
-): Promise<void> {
+  prepareOptions?: PrepareOptions,
+): Promise<string | undefined> {
   const { name, version } = plugin.manifest
-  failed.delete(name)
+  let error: string | undefined
 
   if (def.hooks?.onInstall) {
     const marker = Keys.installed(name)
@@ -70,11 +79,14 @@ async function runHooks(
     // 没装过，或装过的是别的版本：都要跑一次。DDL 由插件写成幂等的
     if (!seen || seen !== version) {
       try {
-        await def.hooks.onInstall(await contexts.prepare(plugin))
+        await def.hooks.onInstall(
+          await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
+        )
         await env.KV.put(marker, version)
         logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
       } catch (err) {
-        failed.set(name, `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`)
+        error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
+        if (!ready.has(name)) failed.set(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
       }
     }
@@ -82,12 +94,27 @@ async function runHooks(
 
   if (def.hooks?.onBoot) {
     try {
-      await def.hooks.onBoot(await contexts.prepare(plugin))
+      await def.hooks.onBoot(
+        await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
+      )
     } catch (err) {
-      failed.set(name, `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`)
+      error ??= `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`
+      if (!ready.has(name)) failed.set(name, error)
       logger.error('插件 onBoot 失败', { plugin: name, ...errorInfo(err) })
     }
   }
+
+  return error
+}
+
+/** 返回该插件在本 isolate 内记录的生命周期失败原因（未失败或尚未执行为 undefined） */
+export function lifecycleFailure(name: string): string | undefined {
+  return failed.get(name)
+}
+
+/** 测试与诊断用：仅在 onInstall / onBoot 均成功完成后才为 true */
+export function isLifecycleReady(name: string): boolean {
+  return ready.has(name)
 }
 
 /** 测试用 */
