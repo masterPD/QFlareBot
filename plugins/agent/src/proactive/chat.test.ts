@@ -38,6 +38,20 @@ describe('proactive worker and DO integration', () => {
     expect(x.reply).toHaveBeenCalledWith('喵，这个话题有意思。')
     expect((await x.obj.history(30)).at(-1)?.content).toBe('喵，这个话题有意思。')
   })
+  it('uses the configured fast model only on implicit chatter, with sampling still enforced',async()=>{
+    const x=setup();x.c.proactive.probability=0.15;x.c.proactive.decisionModel='search'
+    vi.spyOn(Math,'random').mockReturnValue(0.1)
+    await proactiveChat(x.session,x.ctx,x.c,false)
+    expect(x.chat.mock.calls[0]).toBeDefined()
+    const request=vi.mocked(x.chat).mock.calls[0] as unknown as [{model:string;messages:Array<{role:string;content:string}>}]
+    expect(request[0].model).toBe('search')
+    expect(JSON.stringify(request[0].messages)).toContain('不必等别人@你')
+    expect(x.c.model).toBe(defaultConfig.model)
+    const y=setup();y.c.proactive.probability=0.15
+    vi.spyOn(Math,'random').mockReturnValue(0.16)
+    await proactiveChat(y.session,y.ctx,y.c,false)
+    expect(y.chat).not.toHaveBeenCalled()
+  })
   it('concurrent distinct events cannot exceed one call or send reservation', async () => {
     const x=setup()
     await Promise.all(Array.from({length:20},(_,i)=>proactiveChat({...x.session,messageId:String(i)},x.ctx,x.c,false)))

@@ -7,3 +7,5 @@ Local version proactive.2 adds opt-in bounded same-sender followup windows and s
 Package paths adjusted for workspace. No LLM code or credentials vendored.
 
 Local version proactive.3 adds a bounded ingress snapshot of same-whitelisted-group chatter to normal wake/ask context, retaining bot filters, session isolation, persona, history and tool actor permissions.
+
+Local version proactive.4 permits configurable 0-20% sampling, adds an optional fast model alias for implicit chatter, and permits more natural participation while retaining all admission and quota guards.

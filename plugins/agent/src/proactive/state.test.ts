@@ -16,6 +16,13 @@ describe('proactive admission', () => {
       expect(proactiveConfig({...c, ...patch})).toBeNull()
     }
   })
+  it('supports a bounded higher sampling rate and an optional fast model without changing existing defaults',()=>{
+    expect(defaults.probability).toBe(0.05);expect(defaults.decisionModel).toBe('')
+    for(const probability of [0,0.05,0.1,0.15,0.2])expect(proactiveConfig({...c,probability,decisionModel:'search'})).not.toBeNull()
+    for(const patch of [{probability:0.201},{probability:Infinity},{decisionModel:42},{decisionModel:'a'.repeat(129)}]) {
+      expect(proactiveConfig({...c,...patch})).toBeNull()
+    }
+  })
   it('Shanghai midnight differs from UTC and rolls over caps without dropping cooldown', () => {
     const {state, global}=fixture(); state.calls=200; state.sends=100; global.calls=200
     const midnight=Date.parse('2026-12-07T16:00:00Z')

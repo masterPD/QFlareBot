@@ -4,10 +4,12 @@
 
 普通唤醒接入最近群聊的新行为及配置见[群聊背景说明](wake-group-context.md)。
 
+更积极接话与独立快速模型的设置见[参与频率说明](proactive-engagement.md)。
+
 ## 源码核对与实现选择
 
 - QFlareBot：`934fc4e7b87d230bec8dbb8a1eb39cd430aef539`，核心/SDK 0.8.4，SDK 契约 6。
-- Agent：`clown145/qflarebot-plugin-agent@a4edfd7029731a2903cbda999cea770f64145ec6`，0.2.5。源码和许可证收录于 `plugins/agent`，本地版本为 `0.2.5-proactive.3`。
+- Agent：`clown145/qflarebot-plugin-agent@a4edfd7029731a2903cbda999cea770f64145ec6`，0.2.5。源码和许可证收录于 `plugins/agent`，本地版本为 `0.2.5-proactive.4`。
 - LLM：`clown145/qflarebot-plugin-llm@8b9311e19285baf58fead64dd932e7d527e52e8b`，0.2.4。本主动聊天模块不修改LLM；后续Google原生能力扩展见[Google插件说明](google-ai.md)。继续使用现有模型别名。
 
 AgentService 只暴露提示词/旧工具注册，不能让独立插件调用聊天、读取人格或共享历史。因此选择复用 Agent 内部机制，避免跨插件私读数据库。保留插件名 `agent`、DO 类 `Agent`、导出名 `P_agent_Agent` 和 `group:<group_openid>` 会话键；升级不迁移、不清空现有人格和会话。`isolate_sessions=true` 时主动功能拒绝启用，以免误把个人会话合并。

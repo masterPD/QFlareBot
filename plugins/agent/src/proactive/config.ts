@@ -1,4 +1,5 @@
 export interface ProactiveConfig {
+  decisionModel: string
   wakeContextEnabled: boolean
   followupEnabled: boolean
   followupSeconds: number
@@ -16,6 +17,7 @@ export interface ProactiveConfig {
   timezone: string
 }
 export const proactiveDefaults: ProactiveConfig = {
+  decisionModel: '',
   wakeContextEnabled: true,
   followupEnabled: false, followupSeconds: 60, followupLimit: 3, followupIntervalSeconds: 10,
   enabled: false, groups: [], botUsers: [], probability: 0.05,
@@ -31,7 +33,8 @@ export function proactiveConfig(value: unknown): ProactiveConfig | null {
   }
   if (typeof c.followupEnabled !== 'boolean' || typeof c.wakeContextEnabled !== 'boolean') return null
   if (!c.groups.length || c.groups.length > 20 || c.botUsers.length > 100) return null
-  if (!Number.isFinite(c.probability) || c.probability < 0 || c.probability > 0.05) return null
+  if (typeof c.decisionModel !== 'string' || c.decisionModel.length > 128) return null
+  if (!Number.isFinite(c.probability) || c.probability < 0 || c.probability > 0.2) return null
   for (const [k, min, max] of [
     ['followupSeconds', 10, 120], ['followupLimit', 1, 5], ['followupIntervalSeconds', 10, 60],
     ['cooldownSeconds', 60, 3600], ['contextLimit', 1, 30], ['dailyLimit', 1, 100],
@@ -46,6 +49,7 @@ export function localDay(now: number, timezone: string): string {
 export const proactiveSchema = {
   type: 'object', title: '主动聊天（默认关闭，先设置群白名单）', additionalProperties: false,
   properties: {
+    decisionModel: { type: 'string', title: '主动/连续聊天专用模型别名（留空沿用 Agent，建议快速文本模型）', maxLength: 128, default: '' },
     wakeContextEnabled: { type: 'boolean', title: '普通 @/前缀唤醒参考最近群聊（同一白名单群）', default: true },
     followupEnabled: { type: 'boolean', title: '启用连续对话（同一群友）', default: false },
     followupSeconds: { type: 'integer', title: '连续对话窗口（秒，每次成功回复后续期）', minimum: 10, maximum: 120, default: 60 },
@@ -54,7 +58,7 @@ export const proactiveSchema = {
     enabled: { type: 'boolean', default: false },
     groups: { type: 'array', maxItems: 20, items: { type: 'string' }, default: [], title: '允许的 group_openid' },
     botUsers: { type: 'array', maxItems: 100, items: { type: 'string' }, default: [], title: '其他机器人的 member_openid（忽略）' },
-    probability: { type: 'number', minimum: 0, maximum: 0.05, default: 0.05 },
+    probability: { type: 'number', title: '主动聊天判断概率（0.15 表示 15%，最多 20%）', minimum: 0, maximum: 0.2, default: 0.05 },
     cooldownSeconds: { type: 'integer', minimum: 60, maximum: 3600, default: 60 },
     contextLimit: { type: 'integer', minimum: 1, maximum: 30, default: 30 },
     dailyLimit: { type: 'integer', minimum: 1, maximum: 100, default: 100 },
